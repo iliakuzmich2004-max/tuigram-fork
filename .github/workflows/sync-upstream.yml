@@ -22,4 +22,6 @@ jobs:
           git remote add upstream https://github.com/erictran308/tuigram.git
           git fetch upstream
           git merge --no-edit upstream/main
-          git push origin main --tags
+          # No --tags: a pushed v* tag would trigger the upstream Release
+          # workflow here, and it needs the upstream owner's API-key secrets.
+          git push origin main
