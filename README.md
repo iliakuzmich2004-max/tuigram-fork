@@ -187,6 +187,7 @@ The status bar always shows the keys for where you are. The essentials:
 | `R` | React to the selected message: pick an emoji, or type `/` and its name (`heart`, `+1`); `Enter` on one of yours takes it back |
 | `X` | Take back all your reactions to the selected message, without the popup |
 | `gd` | Go to the message a reply answers |
+| `gs` | List who has seen your message in a group, the latest first (for a voice or video message, who played it): `Enter` opens your chat with the person under the cursor. In a chat with one person, it says when they read it. Telegram only tells for your own messages, in small groups and only for a while, and not where someone's privacy settings hide it. Nobody is told you looked |
 | `gu` | Go back to the first unread message, under the "Unread messages" line (`Ctrl-o` comes back). Chats open there anyway |
 | `gm` / `gM` | Go to the oldest message that mentions you or answers yours and that you haven't seen; seeing it reads it, so `gm` again goes to the next. Chats with some show `@` in the list. Once you've seen them all, `gm` goes back through the ones before the cursor, and `gM` on to the ones after it |
 | `I` | What the chat is: a person's username, phone and bio, or a group's or channel's description and members (`j` / `k` go through them, `Enter` opens your chat with one). Also `:info` |
@@ -204,7 +205,7 @@ The status bar always shows the keys for where you are. The essentials:
 | `s` | Find a chat or person: type a name, an `@username` or a `t.me` link, then `Enter` opens it. In a public group or channel you're not in, `i` asks to join |
 | `Ctrl-r` | Resize the panes: `h` / `l` move the line between them left / right, `=` puts it back as at first, `Enter` keeps it (also next time), `Esc` cancels. In a forum's topics, it resizes their pane |
 | `:` | Run a command, typed in full (`Tab` completes the name, and goes on to the next one that fits): `:leave` leaves the group or channel, or ends a secret chat (asks first), `:logout` logs out of Telegram on this computer (asks first), `:info` shows what the chat is and who's in it, `:poll` makes a poll in a group, channel, bot's chat or Saved Messages (question, 2–10 answers, then `a` for anonymous and `m` for several answers), `:proxy` sets a [proxy](#proxy), `:schedule` sends what's written later, at a time you set (`18:30`, `2026-12-31 09:00` or `+45` minutes; not in secret chats), and `:secret`, `:key` and `:timer` for [secret chats](#secret-chats) |
-| `?` | Every shortcut, plus settings and themes |
+| `?` | Every shortcut, plus settings and themes. Press `/` there and type a word, like `reply` or `theme`, to find one (Vietnamese works with or without accents); `Tab` searches the other tab for the same word |
 | `q` | Quit |
 
 ### Formatting

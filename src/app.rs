@@ -47,6 +47,7 @@ use crate::record::{Recorder, Take};
 use crate::schedule;
 use crate::search::{self, MediaMenu, MessageSearch, Who};
 use crate::secret::{KeyView, Secret, SecretState, TimerMenu};
+use crate::seen::{Seen, SeenBy};
 use crate::select::{self, TextSelect};
 use crate::settings::{self, NotificationText, Settings, Side, VideoNoteSize};
 use crate::stickers::{self, Source, StickerPanel};
@@ -126,6 +127,44 @@ enum ProxyChange {
 pub enum Screen {
     Login(Box<Login>),
     Main,
+}
+/// How what has the keys takes them, from `App::typing`.
+struct Typing {
+    /// Ctrl-c ends what's typed into rather than quitting.
+    own_ctrl_c: bool,
+    /// Letters come as they are, not as the QWERTY keys they sit on.
+    as_typed: bool,
+}
+
+/// What takes the keys, from `App::layer`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Layer {
+    Login,
+    Confirm,
+    Notice,
+    KeyView,
+    PhotoView,
+    VideoView,
+    Settings,
+    Delete,
+    React,
+    Vote,
+    Buttons,
+    Pin,
+    Media,
+    Pinned,
+    Timer,
+    Info,
+    Seen,
+    WhoReacted,
+    Select,
+    Menu,
+    Picker,
+    Resize,
+    Prompt,
+    Stickers,
+    Insert,
+    Normal,
 }
 
 pub enum LoginStep {
@@ -605,6 +644,9 @@ pub struct SettingsMenu {
     /// How notifications went out when the popup opened, so turning them
     /// off and on again keeps the way, e.g. "bell".
     pub saved_notifications: Notifications,
+    /// What's typed after `/`, which both tabs list only matches of; `None`
+    /// when not searching.
+    pub query: Option<String>,
     /// Where its tabs and rows were drawn last frame, for the mouse.
     pub drawn: crate::mouse::Popup,
 }
@@ -658,8 +700,37 @@ impl SettingsMenu {
             selected: 0,
             settings_scroll: 0,
             saved_notifications: settings.notifications,
+            query: None,
             drawn: crate::mouse::Popup::default(),
         }
+    }
+
+    /// The rows the settings tab lists: all, or those whose heading and
+    /// label have the words searched for.
+    pub fn listed(&self, labels: &[(&str, String)]) -> Vec<usize> {
+        let query = self.query.as_deref().unwrap_or_default();
+        let found = |(heading, label): &(&str, String)| {
+            search::has_words(&format!("{heading} {label}"), query)
+        };
+        (0..labels.len()).filter(|&i| found(&labels[i])).collect()
+    }
+
+    /// Most a search holds: a long paste would be looked for in every row
+    /// on every frame.
+    pub const MAX_QUERY: usize = 100;
+
+    /// Adds `text` to the search, as far as it has room.
+    fn search_for(&mut self, text: &str) {
+        if let Some(query) = self.query.as_mut() {
+            let room = Self::MAX_QUERY.saturating_sub(query.chars().count());
+            query.extend(text.chars().take(room));
+        }
+    }
+
+    /// Ends the search; the shortcuts' scroll was counted in what it found.
+    fn end_search(&mut self) {
+        self.query = None;
+        self.scroll = 0;
     }
 }
 
@@ -997,6 +1068,13 @@ pub struct App {
     reveal_tx: Option<UnboundedSender<std::io::Result<()>>>,
     /// `I`: what a chat is, and who's in it.
     pub chat_info: Option<ChatInfo>,
+    /// Who has seen a message of yours, in a group (`gs`).
+    pub seen: Option<SeenBy>,
+    /// The message `gs` asked the read time of, in a chat with one person,
+    /// by chat, id and request, until it's said.
+    asking_read: Option<(i64, i64, u32)>,
+    /// Each `gs` asked, counted so an answer to an earlier one is dropped.
+    seen_asked: u32,
     /// Who reacted to a message (`gr`).
     pub who_reacted: Option<crate::who_reacted::WhoReacted>,
     /// Pages of who reacted asked for, counted so an answer to an earlier
@@ -1205,6 +1283,8 @@ impl App {
             video_tx,
             reveal_tx: None,
             chat_info: None,
+            seen: None,
+            asking_read: None,
             text_select: None,
             picker: None,
             finding: None,
@@ -1246,6 +1326,7 @@ impl App {
             pending_g: false,
             who_reacted: None,
             who_reacted_asked: 0,
+            seen_asked: 0,
             linking: None,
             quit_deadline: None,
             terminal_focused: true,
@@ -1677,6 +1758,13 @@ impl App {
                 }
                 self.on_prompt_edit();
             }
+            Event::Paste(text) if self.searching_settings() => {
+                let text = text::clean(&text).replace(['\n', '\t'], " ");
+                if let Some(menu) = self.settings_menu.as_mut() {
+                    menu.search_for(&text);
+                }
+                self.settings_searched();
+            }
             // Files attached and Insert mode under a popup would go out with
             // the next Enter or two, meant for the popup.
             Event::Paste(_) if self.over_panes() => {
@@ -1870,6 +1958,7 @@ impl App {
                 message_id,
                 link,
             } => self.on_message_link(chat_id, message_id, link),
+            TgEvent::Seen { request, seen } => self.on_seen(request, seen),
             TgEvent::Stickers { source, stickers } => self.on_stickers(source, stickers),
             TgEvent::StickerSets(sets) => {
                 if let Some(panel) = self.stickers.as_mut() {
@@ -2699,6 +2788,17 @@ impl App {
                 }) {
                     self.who_reacted = None;
                 }
+                let gone = |&(chat_id, id): &(i64, i64)| {
+                    chat_id == u.chat_id && u.message_ids.contains(&id)
+                };
+                if self
+                    .seen
+                    .as_ref()
+                    .is_some_and(|s| gone(&(s.chat_id, s.message_id)))
+                {
+                    self.seen = None;
+                }
+                self.asking_read.take_if(|&mut (c, m, _)| gone(&(c, m)));
                 if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == u.chat_id) {
                     open.remove(&u.message_ids);
                     // A popup about one of them would act on a message
@@ -2817,26 +2917,13 @@ impl App {
             return;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        // Not while typing: in Insert mode, the prompt, or the picker's search.
-        if ctrl
-            && key.code == KeyCode::Char('c')
-            && self.focus != Focus::Input
-            && self.prompt.is_none()
-            && self.picker.is_none()
-        {
+        let typing = self.typing();
+        if ctrl && key.code == KeyCode::Char('c') && !typing.own_ctrl_c {
             self.quit();
             return;
         }
         self.status = None;
-        // Cyrillic keycaps read as their QWERTY twins outside typing, so
-        // moves and commands work in whichever layout is on. Typing —
-        // Insert mode, prompts, the picker, the login — gets the letters
-        // as they are.
-        let typing = matches!(self.screen, Screen::Login(_))
-            || self.prompt.is_some()
-            || self.picker.is_some()
-            || self.focus == Focus::Input;
-        let key = match (typing, key.code) {
+        let key = match (typing.as_typed, key.code) {
             (false, KeyCode::Char(c)) => {
                 // A terminal may report a shifted letter as the small one
                 // with a Shift modifier: it's the capital it types.
@@ -2848,10 +2935,10 @@ impl App {
             }
             _ => key,
         };
-        match self.screen {
-            Screen::Login(_) => self.on_login_key(key),
-            Screen::Main if self.confirm.is_some() => self.on_confirm_key(key),
-            Screen::Main if self.notice.is_some() => {
+        match self.layer() {
+            Layer::Login => self.on_login_key(key),
+            Layer::Confirm => self.on_confirm_key(key),
+            Layer::Notice => {
                 // Not any key: one typed for something else as it came up
                 // would close it unread.
                 if matches!(key.code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q'))
@@ -2860,34 +2947,33 @@ impl App {
                     self.open_link_outside(link);
                 }
             }
-            Screen::Main if self.key_view.is_some() => {
+            Layer::KeyView => {
                 if matches!(key.code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q')) {
                     self.key_view = None;
                 }
             }
-            Screen::Main if self.photo_view.is_some() => self.on_viewer_key(key),
-            Screen::Main if self.video_view.is_some() => self.on_video_key(key),
-            Screen::Main if self.settings_menu.is_some() => self.on_settings_key(key, ctrl),
-            Screen::Main if self.delete_menu.is_some() => self.on_delete_key(key),
-            Screen::Main if self.react_menu.is_some() => self.on_react_key(key, ctrl),
-            Screen::Main if self.vote_menu.is_some() => self.on_vote_key(key),
-            Screen::Main if self.button_menu.is_some() => self.on_button_key(key),
-            Screen::Main if self.pin_menu.is_some() => self.on_pin_key(key),
-            Screen::Main if self.media_menu.is_some() => self.on_media_key(key, ctrl),
-            Screen::Main if self.pinned_menu.is_some() => self.on_pinned_key(key),
-            Screen::Main if self.timer_menu.is_some() => self.on_timer_key(key),
-            Screen::Main if self.chat_info.is_some() => self.on_info_key(key, ctrl),
-            Screen::Main if self.who_reacted.is_some() => self.on_reacted_key(key),
-            Screen::Main if self.text_select.is_some() => self.on_select_key(key, ctrl),
-            Screen::Main if self.menu.is_some() => self.on_menu_key(key),
-            Screen::Main if self.picker.is_some() => self.on_picker_key(key, ctrl),
-            Screen::Main if self.resizing.is_some() => self.on_resize_key(key, ctrl),
-            Screen::Main if self.prompt.is_some() => self.on_prompt_key(key, ctrl),
-            Screen::Main if self.focus == Focus::Input && self.stickers.is_some() => {
-                self.on_sticker_key(key, ctrl)
-            }
-            Screen::Main if self.focus == Focus::Input => self.on_insert_key(key, ctrl),
-            Screen::Main => self.on_normal_key(key, ctrl),
+            Layer::PhotoView => self.on_viewer_key(key),
+            Layer::VideoView => self.on_video_key(key),
+            Layer::Settings => self.on_settings_key(key, ctrl),
+            Layer::Delete => self.on_delete_key(key),
+            Layer::React => self.on_react_key(key, ctrl),
+            Layer::Vote => self.on_vote_key(key),
+            Layer::Buttons => self.on_button_key(key),
+            Layer::Pin => self.on_pin_key(key),
+            Layer::Media => self.on_media_key(key, ctrl),
+            Layer::Pinned => self.on_pinned_key(key),
+            Layer::Timer => self.on_timer_key(key),
+            Layer::Info => self.on_info_key(key, ctrl),
+            Layer::Seen => self.on_seen_key(key, ctrl),
+            Layer::WhoReacted => self.on_reacted_key(key),
+            Layer::Select => self.on_select_key(key, ctrl),
+            Layer::Menu => self.on_menu_key(key),
+            Layer::Picker => self.on_picker_key(key, ctrl),
+            Layer::Resize => self.on_resize_key(key, ctrl),
+            Layer::Prompt => self.on_prompt_key(key, ctrl),
+            Layer::Stickers => self.on_sticker_key(key, ctrl),
+            Layer::Insert => self.on_insert_key(key, ctrl),
+            Layer::Normal => self.on_normal_key(key, ctrl),
         }
         // The sticker panel and suggestions are part of Insert mode, and
         // close with it.
@@ -3048,7 +3134,7 @@ impl App {
     /// Popups and viewers keep their keys: clicks then do nothing, but in
     /// the `?` popup, which takes them ([`App::on_settings_mouse`]).
     fn on_mouse(&mut self, mouse: MouseEvent) {
-        if matches!(self.screen, Screen::Main) && self.settings_on_top() {
+        if self.settings_on_top() {
             self.on_settings_mouse(mouse);
             return;
         }
@@ -3068,17 +3154,77 @@ impl App {
         }
     }
 
-    /// The `?` popup has the keys: nothing `on_key` hands them to first is up.
-    fn settings_on_top(&self) -> bool {
-        self.settings_menu.is_some()
-            && self.confirm.is_none()
-            && self.notice.is_none()
-            && self.key_view.is_none()
-            && self.photo_view.is_none()
-            && self.video_view.is_none()
+    /// What has the keys: the first of these that's up, in this order,
+    /// is what `on_key` hands the next key to.
+    fn layer(&self) -> Layer {
+        if let Screen::Login(_) = self.screen {
+            return Layer::Login;
+        }
+        let input = self.focus == Focus::Input;
+        [
+            (self.confirm.is_some(), Layer::Confirm),
+            (self.notice.is_some(), Layer::Notice),
+            (self.key_view.is_some(), Layer::KeyView),
+            (self.photo_view.is_some(), Layer::PhotoView),
+            (self.video_view.is_some(), Layer::VideoView),
+            (self.settings_menu.is_some(), Layer::Settings),
+            (self.delete_menu.is_some(), Layer::Delete),
+            (self.react_menu.is_some(), Layer::React),
+            (self.vote_menu.is_some(), Layer::Vote),
+            (self.button_menu.is_some(), Layer::Buttons),
+            (self.pin_menu.is_some(), Layer::Pin),
+            (self.media_menu.is_some(), Layer::Media),
+            (self.pinned_menu.is_some(), Layer::Pinned),
+            (self.timer_menu.is_some(), Layer::Timer),
+            (self.chat_info.is_some(), Layer::Info),
+            (self.seen.is_some(), Layer::Seen),
+            (self.who_reacted.is_some(), Layer::WhoReacted),
+            (self.text_select.is_some(), Layer::Select),
+            (self.menu.is_some(), Layer::Menu),
+            (self.picker.is_some(), Layer::Picker),
+            (self.resizing.is_some(), Layer::Resize),
+            (self.prompt.is_some(), Layer::Prompt),
+            (input && self.stickers.is_some(), Layer::Stickers),
+            (input, Layer::Insert),
+        ]
+        .into_iter()
+        .find_map(|(up, layer)| up.then_some(layer))
+        .unwrap_or(Layer::Normal)
     }
 
-    /// The mouse in the `?` popup: the wheel over it moves as `j` and `k`
+    /// The `?` popup has the keys: nothing `on_key` hands them to first is up.
+    fn settings_on_top(&self) -> bool {
+        self.layer() == Layer::Settings
+    }
+
+    /// How what has the keys takes them. Ctrl-c quits, except where something
+    /// is typed into, which it ends; letters are read as the QWERTY keys
+    /// they sit on, so commands work in either layout, except in text.
+    fn typing(&self) -> Typing {
+        let searching_reactions = (self.react_menu.as_ref()).is_some_and(|m| m.query.is_some());
+        let (own_ctrl_c, as_typed) = match self.layer() {
+            // Ctrl-c is the way out of a login that can't go on.
+            Layer::Login => (false, true),
+            // The grid's keys are commands; its search is text.
+            Layer::Stickers => (
+                true,
+                (self.stickers.as_ref()).is_some_and(|p| p.query.is_some()),
+            ),
+            // What comes up over the composer isn't answered by a word being
+            // written as it does.
+            _ if self.focus == Focus::Input => (true, true),
+            Layer::Prompt | Layer::Picker => (true, true),
+            Layer::Settings if self.searching_settings() => (true, true),
+            Layer::React if searching_reactions => (true, true),
+            _ => (false, false),
+        };
+        Typing {
+            own_ctrl_c,
+            as_typed,
+        }
+    }
+
+    /// The mouse in the `?` popup: the wheel over it moves as the arrows
     /// do, a click on a tab switches to it, and one on a setting puts the
     /// cursor there. Only a click on the setting already under the cursor
     /// changes it, as Enter does, so a stray click changes nothing.
@@ -3090,8 +3236,9 @@ impl App {
         let drawn = &menu.drawn;
         let wheel = |code| drawn.contains(x, y).then_some(code);
         let code = match mouse.kind {
-            MouseEventKind::ScrollDown => wheel(KeyCode::Char('j')),
-            MouseEventKind::ScrollUp => wheel(KeyCode::Char('k')),
+            // Not `j` and `k`, which a search would take as typed.
+            MouseEventKind::ScrollDown => wheel(KeyCode::Down),
+            MouseEventKind::ScrollUp => wheel(KeyCode::Up),
             MouseEventKind::Down(MouseButton::Left) => {
                 let tab = drawn.tab_at(x, y);
                 let on_settings = menu.tab == HelpTab::Settings;
@@ -3257,6 +3404,7 @@ impl App {
             (Focus::Messages, KeyCode::Tab) => self.jump(false),
             (Focus::Chats, KeyCode::Tab) => self.switch_list(1),
             (Focus::Chats, KeyCode::BackTab) => self.switch_list(-1),
+            (Focus::Messages, KeyCode::Char('s')) if pending_g => self.ask_seen(),
             (_, KeyCode::Char('s')) => self.picker = Some(ChatPicker::new(Purpose::Open)),
             (Focus::Chats, KeyCode::Char('/')) => self.open_prompt(PromptKind::Chats),
             (Focus::Messages, KeyCode::Char('/')) => self.open_prompt(PromptKind::Messages),
@@ -5194,6 +5342,7 @@ impl App {
         self.copying.clear();
         self.close_popups();
         self.finding = None;
+        self.asking_read = None;
         // Its launch went with the old client.
         self.opening_web_app = None;
         self.web_app = None;
@@ -5609,6 +5758,7 @@ impl App {
         self.photo_view = None;
         self.video_view = None;
         self.chat_info = None;
+        self.seen = None;
         self.text_select = None;
         self.who_reacted = None;
     }
@@ -5651,6 +5801,8 @@ impl App {
         self.opening_web_app = None;
         // A link coming after the chat was left would replace what was copied since.
         self.linking = None;
+        // Said once another chat is open, it would seem to be about that one.
+        self.asking_read = None;
         if self.open.is_some() {
             self.images.clear();
         }
@@ -5740,6 +5892,16 @@ impl App {
         }
     }
 
+    /// What kind of chat `chat_id` is, for what `P` and `gs` offer in it.
+    fn place_of(&self, chat_id: i64) -> Place {
+        match self.chats.get(chat_id) {
+            _ if self.chats.is_saved(chat_id) => Place::Saved,
+            Some(c) if c.is_private => Place::Private,
+            Some(c) if c.is_channel => Place::Channel,
+            _ => Place::Group,
+        }
+    }
+
     /// `P`: pins the message under the cursor, asking how, or unpins it.
     /// The popup opens at once and fills in when TDLib says it can be.
     fn toggle_pin_message(&mut self) {
@@ -5759,13 +5921,7 @@ impl App {
             }
             SendState::Sent if msg.pinned => self.tg.unpin_message(open.chat_id, id),
             SendState::Sent => {
-                let chat = self.chats.get(open.chat_id);
-                let place = match chat {
-                    _ if self.chats.is_saved(open.chat_id) => Place::Saved,
-                    Some(c) if c.is_private => Place::Private,
-                    Some(c) if c.is_channel => Place::Channel,
-                    _ => Place::Group,
-                };
+                let place = self.place_of(open.chat_id);
                 let with = self
                     .chats
                     .title(open.chat_id)
@@ -6418,13 +6574,16 @@ impl App {
     }
 
     /// The reaction popup takes all keys while it's up. In the grid, `h/j/k/l`
-    /// move; after `/`, keys type the search and the arrows move.
+    /// move; after `/`, keys type the search and the arrows move, Ctrl-c or
+    /// Esc ends it, and other letters with Ctrl than Ctrl-n/p and Ctrl-u/w
+    /// do nothing.
     fn on_react_key(&mut self, key: KeyEvent, ctrl: bool) {
         let Some(menu) = self.react_menu.as_mut() else {
             return;
         };
         let row = reactions::COLUMNS as isize;
         let searching = menu.query.is_some();
+        let cancel = key.code == KeyCode::Esc || (ctrl && key.code == KeyCode::Char('c'));
         match key.code {
             KeyCode::Enter => self.react_with_selected(),
             KeyCode::Left => menu.move_by(-1),
@@ -6434,8 +6593,9 @@ impl App {
             KeyCode::Down => menu.move_by(row),
             KeyCode::Char('n') if ctrl => menu.move_by(1),
             KeyCode::Char('p') if ctrl => menu.move_by(-1),
-            // Esc, or Backspace on an empty search, leaves the search first.
-            KeyCode::Esc if searching => menu.leave_search(),
+            // Esc or Ctrl-c, or Backspace on an empty search, leaves the
+            // search first.
+            _ if searching && cancel => menu.leave_search(),
             KeyCode::Backspace if menu.query.as_ref().is_some_and(|q| q.is_empty()) => {
                 menu.leave_search();
             }
@@ -6443,7 +6603,12 @@ impl App {
                 q.pop();
             }),
             KeyCode::Char('u' | 'w') if ctrl && searching => menu.edit_query(String::clear),
-            KeyCode::Char(c) if searching && !ctrl => menu.edit_query(|q| q.push(c)),
+            // The popup's own keys are letters, which are typed here.
+            KeyCode::Char(c) if searching => {
+                if !ctrl {
+                    menu.edit_query(|q| q.push(c));
+                }
+            }
             KeyCode::Char('h') => menu.move_by(-1),
             KeyCode::Char('l') => menu.move_by(1),
             KeyCode::Char('k') => menu.move_by(-row),
@@ -7040,24 +7205,27 @@ impl App {
 
     /// The sticker panel takes the keys while it's open. In the grid,
     /// `h/j/k/l` move and `H/L` switch tabs; after `/`, keys type the search
-    /// and the arrows move.
+    /// and the arrows move, Ctrl-c or Esc ends it, and other letters with
+    /// Ctrl than Ctrl-n/p and Ctrl-u/w do nothing.
     fn on_sticker_key(&mut self, key: KeyEvent, ctrl: bool) {
         let Some(panel) = self.stickers.as_mut() else {
             return;
         };
         let searching = panel.query.is_some();
+        let cancel = key.code == KeyCode::Esc || (ctrl && key.code == KeyCode::Char('c'));
         let before = panel.search_query();
         match key.code {
             KeyCode::Enter => self.send_sticker(),
-            KeyCode::Char('c') if ctrl => self.leave_insert(),
+            KeyCode::Char('c') if ctrl && !searching => self.leave_insert(),
             KeyCode::Left => panel.move_by(-1),
             KeyCode::Right => panel.move_by(1),
             KeyCode::Up => panel.move_rows(-1),
             KeyCode::Down => panel.move_rows(1),
             KeyCode::Char('n') if ctrl => panel.move_by(1),
             KeyCode::Char('p') if ctrl => panel.move_by(-1),
-            // Esc, or Backspace on an empty search, leaves the search first.
-            KeyCode::Esc if searching => panel.leave_search(),
+            // Esc or Ctrl-c, or Backspace on an empty search, leaves the
+            // search first.
+            _ if searching && cancel => panel.leave_search(),
             KeyCode::Backspace if panel.query.as_ref().is_some_and(|q| q.is_empty()) => {
                 panel.leave_search();
             }
@@ -7065,7 +7233,12 @@ impl App {
                 q.pop();
             }),
             KeyCode::Char('u' | 'w') if ctrl && searching => panel.edit_query(String::clear),
-            KeyCode::Char(c) if searching && !ctrl => panel.edit_query(|q| q.push(c)),
+            // The panel's own keys are letters, which are typed here.
+            KeyCode::Char(c) if searching => {
+                if !ctrl {
+                    panel.edit_query(|q| q.push(c));
+                }
+            }
             KeyCode::Char('h') => panel.move_by(-1),
             KeyCode::Char('l') => panel.move_by(1),
             KeyCode::Char('k') => panel.move_rows(-1),
@@ -7356,6 +7529,130 @@ impl App {
         };
         self.chat_info = None;
         self.write_to(who);
+    }
+
+    /// `gs`: who has seen the message under the cursor, if it's yours. In a
+    /// group they're listed; with one person, when they read it is said.
+    fn ask_seen(&mut self) {
+        let Some(open) = &self.open else {
+            return;
+        };
+        let Some((&id, msg)) = open
+            .cursor_id()
+            .and_then(|id| open.messages.get_key_value(&id))
+        else {
+            return;
+        };
+        let (chat_id, played) = (open.chat_id, msg.voice_or_video_note);
+        let place = self.place_of(chat_id);
+        let refused = match (place, msg.state) {
+            (Place::Saved, _) => Some(lang::t("Nobody else sees Saved Messages")),
+            (Place::Channel, _) => Some(lang::t("A channel counts how many saw a post, not who")),
+            (_, SendState::Pending) => Some(lang::t("Wait until it's sent")),
+            (_, SendState::Failed { .. }) => Some(lang::t("This message wasn't sent")),
+            (_, SendState::Sent) if !msg.outgoing => Some(lang::t(
+                "Telegram says who saw it only of your own messages",
+            )),
+            (_, SendState::Sent) => None,
+        };
+        if let Some(why) = refused {
+            self.status = Some(why.into());
+            return;
+        }
+        let request = self.seen_asked.wrapping_add(1);
+        if place == Place::Private {
+            // The status bar says it's on its way meanwhile.
+            if self
+                .asking_read
+                .is_some_and(|(c, m, _)| (c, m) == (chat_id, id))
+            {
+                return;
+            }
+            self.asking_read = Some((chat_id, id, request));
+        } else {
+            self.seen = Some(SeenBy::new(chat_id, id, played, request));
+        }
+        // Following the newest would take the cursor, and with it the answer,
+        // to whatever comes meanwhile.
+        if let Some(open) = self.open.as_mut()
+            && open.selected.is_none()
+        {
+            open.selected = Some(id);
+        }
+        self.seen_asked = request;
+        self.tg.seen(chat_id, id, request);
+    }
+
+    /// The `gs` whose read time would be said if it came now: the cursor on
+    /// its message, in the message pane with the keys, as the status bar
+    /// doesn't name the message.
+    pub fn awaiting_read(&self) -> Option<u32> {
+        let (chat_id, message_id, request) = self.asking_read?;
+        let open = self.open.as_ref()?;
+        let on_it = open.chat_id == chat_id && open.cursor_id() == Some(message_id);
+        (on_it && self.focus == Focus::Messages && !self.busy()).then_some(request)
+    }
+
+    /// What `gs` asked for, if it's still wanted.
+    fn on_seen(&mut self, request: u32, seen: Result<Seen, String>) {
+        let list = self.seen.as_mut().filter(|s| s.request == request);
+        if let (Some(list), Ok(Seen::By(viewers))) = (list, &seen) {
+            list.viewers = Some(viewers.clone());
+            return;
+        }
+        let said = self.awaiting_read() == Some(request);
+        let listing = self.seen.take_if(|s| s.request == request);
+        let reading = self.asking_read.take_if(|&mut (_, _, r)| r == request);
+        if listing.is_none() && !said {
+            return;
+        }
+        let why = match seen {
+            Ok(Seen::Read(date)) => {
+                let when = crate::seen::when(date);
+                lang::f("Read: {when}", &[("when", &when)])
+            }
+            Ok(Seen::No(why)) => lang::t(why).into(),
+            Ok(Seen::Untold) => match reading {
+                // As its ✓✓ says: a secret chat's, a bot's or an old one's.
+                Some((chat_id, message_id, _)) => {
+                    let chat = self.chats.get(chat_id);
+                    match chat.is_some_and(|c| message_id <= c.read_outbox) {
+                        true => lang::t("Read, but Telegram doesn't say when").into(),
+                        false => lang::t("Not read yet").into(),
+                    }
+                }
+                None => lang::t(
+                    "Telegram only says who saw a message in small groups, and only for a while",
+                )
+                .into(),
+            },
+            Err(why) => why,
+            // Telegram lists viewers only in groups, for the popup above.
+            Ok(Seen::By(_)) => return,
+        };
+        self.status = Some(why);
+    }
+
+    fn on_seen_key(&mut self, key: KeyEvent, ctrl: bool) {
+        let Some(seen) = self.seen.as_mut() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => seen.move_cursor(1),
+            KeyCode::Char('k') | KeyCode::Up => seen.move_cursor(-1),
+            KeyCode::Char('d') if ctrl => seen.move_cursor(HALF_PAGE),
+            KeyCode::Char('u') if ctrl => seen.move_cursor(-HALF_PAGE),
+            KeyCode::Char('g') => seen.move_cursor(isize::MIN),
+            KeyCode::Char('G') => seen.move_cursor(isize::MAX),
+            KeyCode::Enter => {
+                if let Some(user_id) = seen.current().map(|v| v.user_id) {
+                    self.seen = None;
+                    self.write_to(Sender::User(user_id));
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('q') => self.seen = None,
+            _ => {}
+        }
     }
 
     /// `gr`: who reacted to the message under the cursor, or to any photo
@@ -8091,6 +8388,7 @@ impl App {
             || self.photo_view.is_some()
             || self.video_view.is_some()
             || self.chat_info.is_some()
+            || self.seen.is_some()
             || self.text_select.is_some()
             || self.who_reacted.is_some()
     }
@@ -8707,13 +9005,58 @@ impl App {
         }
     }
 
+    /// Whether `/` in the `?` popup is taking what's typed: nothing is over
+    /// the popup, which would take the keys first.
+    pub fn searching_settings(&self) -> bool {
+        self.settings_on_top() && (self.settings_menu.as_ref()).is_some_and(|m| m.query.is_some())
+    }
+
     /// The `?` popup takes all keys while it's up. Tab (or h/l) switches
     /// between the shortcuts and the settings. On the settings, Enter or
-    /// Space changes the one under the cursor and saves it at once.
+    /// Space changes the one under the cursor and saves it at once. `/`
+    /// searches both tabs; while it does, letters and Space are typed.
     fn on_settings_key(&mut self, key: KeyEvent, ctrl: bool) {
         let Some(menu) = self.settings_menu.as_mut() else {
             return;
         };
+        let typed = menu.query.is_some() && !ctrl;
+        let cancel = key.code == KeyCode::Esc || (ctrl && key.code == KeyCode::Char('c'));
+        match (key.code, menu.query.as_mut()) {
+            // Esc or Ctrl-c, or Backspace on an empty search, leaves the
+            // search first.
+            (_, Some(_)) if cancel => {
+                menu.end_search();
+                return;
+            }
+            (KeyCode::Backspace, Some(query)) => {
+                if query.pop().is_none() {
+                    menu.end_search();
+                }
+                self.settings_searched();
+                return;
+            }
+            (KeyCode::Char('u' | 'w'), Some(query)) if ctrl => {
+                query.clear();
+                self.settings_searched();
+                return;
+            }
+            (KeyCode::Char(c), Some(_)) if typed => {
+                menu.search_for(c.encode_utf8(&mut [0; 4]));
+                self.settings_searched();
+                return;
+            }
+            // The popup's own keys are letters, which are typed here: with
+            // Ctrl, only the moves below go on, not Ctrl-d, as Ctrl-u clears.
+            (KeyCode::Char(c), Some(_)) if !matches!(c, 'n' | 'p') => return,
+            (KeyCode::Char('/'), None) => {
+                menu.query = Some(String::new());
+                return;
+            }
+            _ => {}
+        }
+        let labels = ui::setting_labels(&self.sounds, &self.themes);
+        let listed = menu.listed(&labels);
+        let at = listed.iter().position(|&i| i == menu.selected);
         match key.code {
             KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('h' | 'l') => {
                 menu.tab = match menu.tab {
@@ -8723,7 +9066,10 @@ impl App {
                 return;
             }
             KeyCode::Enter | KeyCode::Char(' ') if menu.tab == HelpTab::Settings => {
-                self.change_setting();
+                // Nothing found: the cursor's setting isn't on screen.
+                if at.is_some() {
+                    self.change_setting();
+                }
                 return;
             }
             KeyCode::Esc | KeyCode::Char('q' | '?') => {
@@ -8735,6 +9081,8 @@ impl App {
         let delta = match key.code {
             KeyCode::Char('j') | KeyCode::Down => 1,
             KeyCode::Char('k') | KeyCode::Up => -1,
+            KeyCode::Char('n') if ctrl => 1,
+            KeyCode::Char('p') if ctrl => -1,
             KeyCode::Char('d') if ctrl => HALF_PAGE,
             KeyCode::Char('u') if ctrl => -HALF_PAGE,
             KeyCode::Char('g') => isize::MIN,
@@ -8745,9 +9093,27 @@ impl App {
             // Drawing stops it at the end of the list.
             HelpTab::Shortcuts => menu.scroll = menu.scroll.saturating_add_signed(delta),
             HelpTab::Settings => {
-                let last = SettingsMenu::themes(&self.sounds) + self.themes.list.len() - 1;
-                menu.selected = menu.selected.saturating_add_signed(delta).min(last);
+                if let Some(at) = at {
+                    let to = at.saturating_add_signed(delta).min(listed.len() - 1);
+                    menu.selected = listed[to];
+                }
             }
+        }
+    }
+
+    /// The `?` popup lists other rows now: the shortcuts show from the top,
+    /// and the cursor goes to the first setting found, unless it's on one.
+    fn settings_searched(&mut self) {
+        let Some(menu) = self.settings_menu.as_mut() else {
+            return;
+        };
+        menu.scroll = 0;
+        let labels = ui::setting_labels(&self.sounds, &self.themes);
+        let listed = menu.listed(&labels);
+        if !listed.contains(&menu.selected)
+            && let Some(&first) = listed.first()
+        {
+            menu.selected = first;
         }
     }
 
@@ -8809,6 +9175,8 @@ impl App {
                 let lang = crate::lang::Lang::ALL[i - SettingsMenu::LANGUAGE];
                 settings.language = lang.code().into();
                 crate::lang::set(lang);
+                // Words of the language before would find nothing now.
+                menu.end_search();
                 // Their names and errors are worded as they're read.
                 if let Some(dir) = self.themes.dir.clone() {
                     self.themes = Themes::load(&dir);
@@ -9930,7 +10298,7 @@ mod tests {
             "h goes to the chat, on the left"
         );
         // Wide enough for every hint.
-        let status = screen_of(&mut app, 300).pop().unwrap();
+        let status = screen_of(&mut app, 340).pop().unwrap();
         assert!(
             status.contains("l back") && !status.contains("h back"),
             "{status}"
@@ -10073,6 +10441,374 @@ mod tests {
             row: y,
             modifiers: KeyModifiers::NONE,
         }
+    }
+
+    #[test]
+    fn slash_in_the_help_popup_finds_shortcuts_and_settings() {
+        let none = KeyModifiers::NONE;
+        let mut app = test_app("help-search");
+        let typed = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                press(app, KeyCode::Char(c), none);
+            }
+        };
+        let screen = |app: &mut App| -> String {
+            let rows = grid(app, 120).into_iter();
+            rows.map(|r| r.into_iter().collect::<String>() + "\n")
+                .collect()
+        };
+        press(&mut app, KeyCode::Char('?'), none);
+        press(&mut app, KeyCode::Char('/'), none);
+        // Words in any order and case, among letters that are keys here.
+        typed(&mut app, "reply JUMP");
+        assert!(screen(&mut app).contains("No shortcuts found"));
+        typed(&mut app, "q");
+        assert!(app.settings_menu.is_some(), "typed, not a key");
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        typed(&mut app, "answers GO");
+        let shown = screen(&mut app);
+        assert!(
+            shown.contains("Go to the message a reply answers"),
+            "{shown}"
+        );
+        assert!(!shown.contains("Delete"), "only what's found: {shown}");
+
+        // The same words look in the settings, where Enter changes the one
+        // under the cursor, and only one that's listed.
+        let animations = app.settings.animations;
+        press(&mut app, KeyCode::Tab, none);
+        assert!(screen(&mut app).contains("No settings found"));
+        app.settings_menu.as_mut().unwrap().selected = SettingsMenu::ANIMATIONS;
+        press(&mut app, KeyCode::Enter, none);
+        assert_eq!(app.settings.animations, animations, "it isn't listed");
+        app.settings_menu.as_mut().unwrap().selected = SettingsMenu::LANGUAGE;
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        typed(&mut app, "look");
+        press(&mut app, KeyCode::Down, none);
+        press(&mut app, KeyCode::Down, none);
+        press(&mut app, KeyCode::Down, none);
+        let menu = app.settings_menu.as_ref().unwrap();
+        assert_eq!(menu.selected, SettingsMenu::ANIMATIONS, "the last found");
+        press(&mut app, KeyCode::Enter, none);
+        assert_eq!(app.settings.animations, !animations);
+
+        // The wheel moves it rather than typing; Esc leaves the search first.
+        screen(&mut app);
+        let area = app.settings_menu.as_ref().unwrap().drawn.area;
+        let at = (area.x + 3, area.y + 3);
+        app.on_mouse(mouse_at(MouseEventKind::ScrollUp, at));
+        let menu = app.settings_menu.as_ref().unwrap();
+        assert_eq!(menu.selected, SettingsMenu::PILLS);
+        assert_eq!(menu.query.as_deref(), Some("look"));
+        press(&mut app, KeyCode::Esc, none);
+        let menu = app.settings_menu.as_ref().expect("still up");
+        assert_eq!(menu.query, None);
+        assert_eq!(menu.selected, SettingsMenu::PILLS, "the cursor stays");
+        press(&mut app, KeyCode::Esc, none);
+        assert!(app.settings_menu.is_none());
+    }
+
+    #[test]
+    fn ctrl_c_in_the_help_popup_search_ends_the_search_rather_than_quitting() {
+        let mut app = test_app("help-search-ctrl-c");
+        press(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.quit_deadline.is_none(), "not quit mid-search");
+        let menu = app.settings_menu.as_ref().expect("still up");
+        assert_eq!(menu.query, None);
+        // Out of the search, it quits as anywhere else.
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.quit_deadline.is_some());
+    }
+
+    #[test]
+    fn ctrl_letters_in_the_help_popup_search_reach_none_of_its_commands() {
+        let mut app = test_app("help-search-ctrl-letters");
+        press(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+        // Ctrl-d too: Ctrl-u, its pair, empties the search here.
+        for c in ['h', 'l', 'q', '?', 'g', 'd'] {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::CONTROL);
+        }
+        let menu = app.settings_menu.as_ref().expect("still up");
+        assert_eq!(menu.tab, HelpTab::Shortcuts);
+        assert_eq!(menu.query.as_deref(), Some("r"));
+        assert_eq!(menu.scroll, 0, "not paged");
+    }
+
+    #[test]
+    fn ctrl_letters_in_the_reaction_search_reach_none_of_its_commands() {
+        let mut app = test_app("react-search-ctrl-letters");
+        app.focus = Focus::Messages;
+        let id = plain_message(&mut app);
+        let mut menu = ReactMenu::new(id, "hi".into());
+        menu.set_choices(vec!["👍".into(), "❤️".into(), "🔥".into()], &[]);
+        app.react_menu = Some(menu);
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+        // Ctrl-Shift-X is X with the kitty protocol: it would take your
+        // reactions back.
+        let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        press(&mut app, KeyCode::Char('X'), ctrl_shift);
+        press(&mut app, KeyCode::Char('R'), ctrl_shift);
+        for c in ['q', 'l', 'j'] {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::CONTROL);
+        }
+        let menu = app.react_menu.as_ref().expect("still up");
+        assert_eq!(menu.query.as_deref(), Some("e"));
+        assert_eq!(menu.selected, 0, "not moved");
+        // Out of the search, its keys work as before.
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('q'), KeyModifiers::NONE);
+        assert!(app.react_menu.is_none());
+    }
+
+    #[test]
+    fn ctrl_c_in_the_reaction_search_ends_the_search_rather_than_quitting() {
+        let mut app = test_app("react-search-ctrl-c");
+        app.focus = Focus::Messages;
+        let id = plain_message(&mut app);
+        app.react_menu = Some(ReactMenu::new(id, "hi".into()));
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('h'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.quit_deadline.is_none(), "not quit mid-search");
+        let menu = app.react_menu.as_ref().expect("still up");
+        assert_eq!(menu.query, None);
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.quit_deadline.is_some());
+    }
+
+    #[test]
+    fn a_popup_over_the_reaction_search_leaves_ctrl_c_to_quit() {
+        let mut app = test_app("react-search-under-popup");
+        app.focus = Focus::Messages;
+        let id = plain_message(&mut app);
+        app.react_menu = Some(ReactMenu::new(id, "hi".into()));
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        app.confirm = Some(Confirm::new("Log out?", Vec::new(), Confirmed::Logout));
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.quit_deadline.is_some());
+    }
+
+    #[test]
+    fn what_is_written_in_the_composer_doesnt_answer_a_confirmation_over_it() {
+        let mut app = test_app("confirm-over-composer");
+        app.focus = Focus::Input;
+        let mut confirm = Confirm::new("Leave?", Vec::new(), Confirmed::Leave(1));
+        confirm.shown = Instant::now() - CONFIRM_GRACE;
+        app.confirm = Some(confirm);
+        // A Russian word, as it comes up mid-sentence: н sits where y is.
+        press(&mut app, KeyCode::Char('н'), KeyModifiers::NONE);
+        assert!(app.confirm.is_some(), "not taken as y");
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.quit_deadline.is_none(), "not quit while writing");
+        // Out of Insert mode, н is y there as anywhere.
+        app.focus = Focus::Messages;
+        press(&mut app, KeyCode::Char('н'), KeyModifiers::NONE);
+        assert!(app.confirm.is_none());
+    }
+
+    #[test]
+    fn the_reaction_search_takes_letters_as_typed() {
+        let mut app = test_app("react-search-cyrillic");
+        app.focus = Focus::Messages;
+        let id = plain_message(&mut app);
+        app.react_menu = Some(ReactMenu::new(id, "hi".into()));
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('с'), KeyModifiers::NONE);
+        let menu = app.react_menu.as_ref().unwrap();
+        assert_eq!(menu.query.as_deref(), Some("с"));
+    }
+
+    #[test]
+    fn the_sticker_grid_reads_cyrillic_keycaps_as_qwerty_but_its_search_doesnt() {
+        let mut app = test_app("sticker-grid-cyrillic");
+        app.focus = Focus::Input;
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let cat = |file_id| stickers::Sticker {
+            file_id,
+            width: 512,
+            height: 512,
+            emoji: "🐱".into(),
+            preview: None,
+        };
+        let mut panel = StickerPanel::new(chat_id);
+        panel.set_stickers(Source::Recent, vec![cat(1), cat(2)]);
+        app.stickers = Some(panel);
+        // д is l.
+        press(&mut app, KeyCode::Char('д'), KeyModifiers::NONE);
+        assert_eq!(app.stickers.as_ref().unwrap().selected, 1);
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('к'), KeyModifiers::NONE);
+        let panel = app.stickers.as_ref().unwrap();
+        assert_eq!(panel.query.as_deref(), Some("к"));
+    }
+
+    #[test]
+    fn ctrl_letters_in_the_sticker_search_reach_none_of_the_panels_keys() {
+        let mut app = test_app("sticker-search-ctrl-letters");
+        app.focus = Focus::Input;
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.stickers = Some(StickerPanel::new(chat_id));
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::NONE);
+        let cat = |file_id| stickers::Sticker {
+            file_id,
+            width: 512,
+            height: 512,
+            emoji: "🐱".into(),
+            preview: None,
+        };
+        let found = vec![cat(1), cat(2), cat(3)];
+        app.stickers.as_mut().unwrap().set_found("c", found);
+        let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        press(&mut app, KeyCode::Char('L'), ctrl_shift);
+        for c in ['q', 'i', 'l', 'j'] {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::CONTROL);
+        }
+        let panel = app.stickers.as_ref().expect("still open");
+        assert_eq!(panel.query.as_deref(), Some("c"));
+        assert_eq!(panel.tab, 0, "no other tab");
+        assert_eq!(panel.selected, 0, "not moved");
+        assert_eq!(app.focus, Focus::Input);
+        // Ctrl-c ends the search, as in the other popups' searches.
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let panel = app.stickers.as_ref().expect("still open");
+        assert_eq!(panel.query, None);
+        assert_eq!(app.focus, Focus::Input);
+        // Out of the search, its keys work as before.
+        press(&mut app, KeyCode::Char('L'), KeyModifiers::NONE);
+        assert_eq!(app.stickers.as_ref().unwrap().tab, 1);
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(app.focus, Focus::Messages, "Ctrl-c stops writing");
+    }
+
+    #[test]
+    fn a_paste_goes_into_the_help_popup_search_on_one_line() {
+        let mut app = test_app("help-search-paste");
+        press(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        app.on_terminal_event(Event::Paste("tra\nloi".into()));
+        let menu = app.settings_menu.as_ref().unwrap();
+        assert_eq!(menu.query.as_deref(), Some("tra loi"));
+        assert_eq!(app.status, None, "not refused");
+    }
+
+    #[test]
+    fn a_long_paste_into_the_help_popup_search_is_cut() {
+        let mut app = test_app("help-search-long-paste");
+        press(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        app.on_terminal_event(Event::Paste("x".repeat(100_000)));
+        app.on_terminal_event(Event::Paste("y".repeat(100_000)));
+        let query = app.settings_menu.as_ref().unwrap().query.clone().unwrap();
+        assert_eq!(query, "x".repeat(SettingsMenu::MAX_QUERY));
+    }
+
+    #[test]
+    fn leaving_the_help_popup_search_shows_the_shortcuts_from_the_top() {
+        let mut app = test_app("help-search-leave");
+        press(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(app.settings_menu.as_ref().unwrap().scroll, 2);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(app.settings_menu.as_ref().unwrap().scroll, 0);
+    }
+
+    #[test]
+    fn a_popup_over_the_help_popup_search_gets_keys_as_ever() {
+        let mut app = test_app("help-search-under");
+        press(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        app.confirm = Some(Confirm::new("Log out?", Vec::new(), Confirmed::Logout));
+        assert!(!app.searching_settings());
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.quit_deadline.is_some(), "Ctrl-c quits");
+    }
+
+    #[test]
+    fn while_searching_the_status_bar_leaves_enter_to_the_popups_border() {
+        let mut app = test_app("help-search-hints");
+        press(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        let status = |app: &mut App| screen_of(app, 200).pop().unwrap();
+        assert!(!status(&mut app).contains("Enter"), "{}", status(&mut app));
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        for c in "zzzz".chars() {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        assert!(!status(&mut app).contains("Enter"), "{}", status(&mut app));
+    }
+
+    #[test]
+    fn the_help_popup_search_shows_the_end_of_what_is_typed() {
+        let mut app = test_app("help-search-long");
+        press(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        let typed = format!("{}end", "x".repeat(80));
+        for c in typed.chars() {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        let rows = screen_of(&mut app, 60);
+        let row = rows.iter().find(|r| r.contains(" / ")).expect("the search");
+        assert!(row.contains("…xxx") && row.contains("end"), "{row}");
+    }
+
+    #[test]
+    fn the_settings_popup_search_takes_letters_as_typed_and_ends_with_the_language() {
+        let none = KeyModifiers::NONE;
+        let mut app = test_app("help-search-ru");
+        crate::lang::set(crate::lang::Lang::Ru);
+        app.settings.language = "ru".into();
+        press(&mut app, KeyCode::Char('?'), none);
+        press(&mut app, KeyCode::Tab, none);
+        press(&mut app, KeyCode::Char('/'), none);
+        for c in "язык".chars() {
+            press(&mut app, KeyCode::Char(c), none);
+        }
+        let menu = app.settings_menu.as_ref().unwrap();
+        assert_eq!(menu.query.as_deref(), Some("язык"));
+        let labels = ui::setting_labels(&app.sounds, &app.themes);
+        assert_eq!(menu.listed(&labels), [0, 1, 2], "the languages");
+        app.settings_menu.as_mut().unwrap().selected = SettingsMenu::LANGUAGE;
+        press(&mut app, KeyCode::Enter, none);
+        assert_eq!(app.settings.language, "en");
+        assert_eq!(app.settings_menu.as_ref().unwrap().query, None);
+    }
+
+    #[test]
+    fn in_vietnamese_the_help_popup_is_searched_without_accents() {
+        let none = KeyModifiers::NONE;
+        let mut app = test_app("help-search-vi");
+        crate::lang::set(crate::lang::Lang::Vi);
+        press(&mut app, KeyCode::Char('?'), none);
+        press(&mut app, KeyCode::Char('/'), none);
+        for c in "tra loi".chars() {
+            press(&mut app, KeyCode::Char(c), none);
+        }
+        let rows = grid(&mut app, 120).into_iter();
+        let shown: Vec<String> = rows.map(|r| r.into_iter().collect()).collect();
+        assert!(
+            shown
+                .iter()
+                .any(|r| r.contains("Đến tin nhắn được trả lời")),
+            "{shown:#?}"
+        );
+        // The settings too: "giao dien" is the themes' heading.
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        for c in "giao dien".chars() {
+            press(&mut app, KeyCode::Char(c), none);
+        }
+        let labels = ui::setting_labels(&app.sounds, &app.themes);
+        let listed = app.settings_menu.as_ref().unwrap().listed(&labels);
+        assert!(listed.contains(&SettingsMenu::themes(&app.sounds)));
     }
 
     #[test]
@@ -10586,6 +11322,367 @@ mod tests {
         assert_eq!(app.status, None, "not the photo");
         app.on_clipboard(decoded(app.copies));
         assert!(app.status.is_some(), "the newest copy's is");
+    }
+
+    #[test]
+    fn g_s_lists_who_has_seen_your_message_or_says_when_they_read_it() {
+        use crate::seen::{Seen, Viewer};
+        let mut app = test_app("seen-by");
+        app.focus = Focus::Messages;
+        let id = plain_message(&mut app);
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.chats.add_local(chat_id, "Hiking", None).peer = Some(Peer::Supergroup(5));
+        app.users.insert(2, "Chardy".into());
+        let yours = |app: &mut App, outgoing| {
+            let open = app.open.as_mut().unwrap();
+            open.messages.get_mut(&id).unwrap().outgoing = outgoing;
+        };
+        let g_s = |app: &mut App| {
+            app.status = None;
+            press(app, KeyCode::Char('g'), KeyModifiers::NONE);
+            press(app, KeyCode::Char('s'), KeyModifiers::NONE);
+        };
+        let answer = |app: &App, seen| TgEvent::Seen {
+            request: app.seen_asked,
+            seen: Ok(seen),
+        };
+        let viewed = || {
+            Seen::By(vec![Viewer {
+                user_id: 2,
+                date: 1_700_000_000,
+            }])
+        };
+
+        yours(&mut app, false);
+        g_s(&mut app);
+        assert!(app.seen.is_none() && app.picker.is_none());
+        let said = app.status.take().unwrap_or_default();
+        assert!(said.contains("only of your own messages"), "{said}");
+
+        // Your own: the list comes up at once, and fills in.
+        yours(&mut app, true);
+        g_s(&mut app);
+        let listed = |app: &App| app.seen.as_ref().unwrap().viewers.as_ref().map(Vec::len);
+        assert_eq!(listed(&app), None, "asked");
+        let mut earlier = answer(&app, viewed());
+        if let TgEvent::Seen { request, .. } = &mut earlier {
+            *request -= 1;
+        }
+        app.on_tg(earlier);
+        assert_eq!(listed(&app), None, "an earlier question's");
+        app.on_tg(answer(&app, viewed()));
+        let screen: Vec<String> = grid(&mut app, 120)
+            .into_iter()
+            .map(|r| r.into_iter().collect())
+            .collect();
+        let shows = |s: &str| screen.iter().any(|r| r.contains(s));
+        assert!(shows("Seen by (1)") && shows("Chardy"), "{screen:#?}");
+        assert!(screen.last().unwrap().contains("Enter write to them"));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.seen.is_none() && app.finding.is_some());
+
+        // Refused, it closes and says why; closed, a late list stays away.
+        app.finding = None;
+        g_s(&mut app);
+        app.on_tg(answer(&app, Seen::No("Not read yet")));
+        assert!(app.seen.is_none());
+        assert_eq!(app.status.take().as_deref(), Some("Not read yet"));
+        g_s(&mut app);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.on_tg(answer(&app, viewed()));
+        assert!(app.seen.is_none());
+
+        // With one person there's no list: when they read it is said, unless
+        // the chat was left meanwhile.
+        let chat = app.chats.add_local(chat_id, "Chardy", None);
+        (chat.is_private, chat.peer) = (true, Some(Peer::User(2)));
+        g_s(&mut app);
+        assert!(app.seen.is_none());
+        app.on_tg(answer(&app, Seen::Read(1_700_000_000)));
+        let said = app.status.take().unwrap_or_default();
+        assert!(said.starts_with("Read: "), "{said}");
+        g_s(&mut app);
+        app.leave_messages();
+        app.on_tg(answer(&app, Seen::Read(1_700_000_000)));
+        assert_eq!(app.status, None, "not said");
+    }
+
+    /// The first plain message, made yours, in a group if `group`, else in a
+    /// chat with one person.
+    fn your_message_in(app: &mut App, group: bool) -> (i64, i64) {
+        app.focus = Focus::Messages;
+        let id = plain_message(app);
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let peer = if group {
+            Peer::Supergroup(5)
+        } else {
+            Peer::User(2)
+        };
+        let chat = app.chats.add_local(chat_id, "Hiking", None);
+        (chat.is_private, chat.peer) = (!group, Some(peer));
+        app.open
+            .as_mut()
+            .unwrap()
+            .messages
+            .get_mut(&id)
+            .unwrap()
+            .outgoing = true;
+        (chat_id, id)
+    }
+
+    /// TDLib's answer to the last `gs`.
+    fn told(app: &App, seen: Result<Seen, String>) -> TgEvent {
+        TgEvent::Seen {
+            request: app.seen_asked,
+            seen,
+        }
+    }
+
+    fn press_g_s(app: &mut App) {
+        app.status = None;
+        press(app, KeyCode::Char('g'), KeyModifiers::NONE);
+        press(app, KeyCode::Char('s'), KeyModifiers::NONE);
+    }
+
+    fn deleted(chat_id: i64, message_ids: Vec<i64>) -> TgEvent {
+        TgEvent::Update(Box::new(Update::DeleteMessages(
+            tdlib_rs::types::UpdateDeleteMessages {
+                chat_id,
+                message_ids,
+                is_permanent: true,
+                from_cache: false,
+            },
+        )))
+    }
+
+    #[test]
+    fn seen_by_closes_once_its_message_is_deleted() {
+        let mut app = test_app("seen-deleted");
+        let (chat_id, id) = your_message_in(&mut app, true);
+        press_g_s(&mut app);
+        assert!(app.seen.is_some());
+        app.on_tg(deleted(chat_id, vec![id + 1000]));
+        assert!(app.seen.is_some(), "another message went");
+        app.on_tg(deleted(chat_id, vec![id]));
+        assert!(app.seen.is_none());
+
+        // With one person, when it was read isn't said of a message gone.
+        let mut app = test_app("seen-deleted-read");
+        let (chat_id, id) = your_message_in(&mut app, false);
+        press_g_s(&mut app);
+        app.on_tg(deleted(chat_id, vec![id]));
+        app.on_tg(told(&app, Ok(Seen::Read(1_700_000_000))));
+        assert_eq!(app.status, None, "not said");
+    }
+
+    #[test]
+    fn seen_by_says_played_by_for_a_voice_message_another_app_plays() {
+        let mut app = test_app("seen-played");
+        let (_, id) = your_message_in(&mut app, true);
+        let msg = app.open.as_mut().unwrap().messages.get_mut(&id).unwrap();
+        // An MP3 or M4A one: no waveform here.
+        (msg.voice_or_video_note, msg.voice) = (true, None);
+        press_g_s(&mut app);
+        let rows = screen_rows(&mut app, 120);
+        assert!(rows.iter().any(|r| r.contains("Played by")), "{rows:#?}");
+    }
+
+    #[test]
+    fn gs_says_why_telegram_tells_nothing_for_the_kind_of_chat_its_in() {
+        let mut app = test_app("seen-untold");
+        let (chat_id, id) = your_message_in(&mut app, true);
+        press_g_s(&mut app);
+        app.on_tg(told(&app, Ok(Seen::Untold)));
+        let said = app.status.take().unwrap_or_default();
+        assert!(said.contains("small groups"), "{said}");
+        assert!(!said.contains("week"), "Telegram's to change: {said}");
+
+        let chat = app.chats.add_local(chat_id, "Chardy", None);
+        (chat.is_private, chat.peer) = (true, Some(Peer::User(2)));
+        press_g_s(&mut app);
+        app.on_tg(told(&app, Ok(Seen::Untold)));
+        assert_eq!(app.status.take().as_deref(), Some("Not read yet"), "no ✓✓");
+        app.chats.set_read_outbox(chat_id, id);
+        press_g_s(&mut app);
+        app.on_tg(told(&app, Ok(Seen::Untold)));
+        let said = app.status.take().unwrap_or_default();
+        assert!(
+            said.starts_with("Read") && said.contains("doesn't say when"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn gs_says_a_refusal_only_while_its_answer_is_awaited() {
+        let mut app = test_app("seen-refused");
+        your_message_in(&mut app, true);
+        let why = "Too Many Requests: retry after 9";
+        press_g_s(&mut app);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.on_tg(told(&app, Err(why.into())));
+        assert_eq!(app.status, None, "the popup was closed");
+        press_g_s(&mut app);
+        app.on_tg(told(&app, Err(why.into())));
+        assert!(app.seen.is_none(), "nobody to list");
+        assert_eq!(app.status.as_deref(), Some(why));
+    }
+
+    #[test]
+    fn gs_says_why_saved_messages_and_channels_have_nobody_to_list() {
+        // Whoever sent it: one forwarded there, another admin's post.
+        let theirs = |app: &mut App, id| {
+            let open = app.open.as_mut().unwrap();
+            open.messages.get_mut(&id).unwrap().outgoing = false;
+        };
+        let mut app = test_app("seen-saved");
+        let (chat_id, id) = your_message_in(&mut app, true);
+        app.chats.set_my_id(chat_id);
+        theirs(&mut app, id);
+        press_g_s(&mut app);
+        assert!(app.seen.is_none());
+        let said = app.status.take().unwrap_or_default();
+        assert!(said.contains("Saved Messages"), "{said}");
+
+        let mut app = test_app("seen-channel");
+        let (chat_id, id) = your_message_in(&mut app, true);
+        app.chats.add_local(chat_id, "News", None).is_channel = true;
+        theirs(&mut app, id);
+        press_g_s(&mut app);
+        assert!(app.seen.is_none());
+        let said = app.status.take().unwrap_or_default();
+        assert!(said.contains("channel"), "{said}");
+    }
+
+    #[test]
+    fn logging_out_forgets_the_read_time_asked_for() {
+        let mut app = test_app("seen-logout");
+        your_message_in(&mut app, false);
+        press_g_s(&mut app);
+        assert!(app.asking_read.is_some());
+        app.forget_session();
+        assert_eq!(app.asking_read, None);
+    }
+
+    #[test]
+    fn a_read_time_is_said_only_while_the_cursor_is_on_its_message_with_the_keys() {
+        let mut app = test_app("seen-cursor-moved");
+        let (_, id) = your_message_in(&mut app, false);
+        let read = |app: &App| told(app, Ok(Seen::Read(1_700_000_000)));
+        let said = |app: &App| app.status.clone().unwrap_or_default();
+        press_g_s(&mut app);
+        let open = app.open.as_mut().unwrap();
+        let other = *open.messages.keys().find(|&&k| k != id).unwrap();
+        open.selected = Some(other);
+        app.on_tg(read(&app));
+        assert!(!said(&app).starts_with("Read"), "{}", said(&app));
+
+        app.open.as_mut().unwrap().selected = Some(id);
+        press_g_s(&mut app);
+        app.focus = Focus::Chats;
+        app.on_tg(read(&app));
+        assert!(
+            !said(&app).starts_with("Read"),
+            "keys elsewhere: {}",
+            said(&app)
+        );
+
+        // A message of another chat, with the same id, isn't it.
+        app.focus = Focus::Messages;
+        press_g_s(&mut app);
+        app.open.as_mut().unwrap().chat_id += 1;
+        app.on_tg(read(&app));
+        assert!(
+            !said(&app).starts_with("Read"),
+            "another chat: {}",
+            said(&app)
+        );
+        app.open.as_mut().unwrap().chat_id -= 1;
+
+        app.focus = Focus::Messages;
+        press_g_s(&mut app);
+        app.on_tg(read(&app));
+        assert!(said(&app).starts_with("Read: "), "{}", said(&app));
+    }
+
+    #[test]
+    fn gs_keeps_the_cursor_on_its_message_while_new_ones_come() {
+        let mut app = test_app("seen-following");
+        let (_, id) = your_message_in(&mut app, false);
+        let open = app.open.as_mut().unwrap();
+        let mut later = open.messages.split_off(&(id + 1));
+        open.selected = None;
+        press_g_s(&mut app);
+        // Someone writes meanwhile.
+        let (_, arrived) = later.pop_first().expect("a message after it");
+        app.open.as_mut().unwrap().messages.insert(id + 1, arrived);
+        app.on_tg(told(&app, Ok(Seen::Read(1_700_000_000))));
+        let said = app.status.clone().unwrap_or_default();
+        assert!(said.starts_with("Read: "), "{said}");
+    }
+
+    #[test]
+    fn a_late_answer_to_an_earlier_gs_doesnt_fill_the_popup_opened_since() {
+        use crate::seen::Viewer;
+        let mut app = test_app("seen-reopened");
+        your_message_in(&mut app, true);
+        let by = |n: i64| {
+            let date = 1_700_000_000;
+            Ok(Seen::By(
+                (1..=n).map(|user_id| Viewer { user_id, date }).collect(),
+            ))
+        };
+        press_g_s(&mut app);
+        let first = told(&app, by(2));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        press_g_s(&mut app);
+        app.on_tg(told(&app, by(3)));
+        app.on_tg(first);
+        let listed = app
+            .seen
+            .as_ref()
+            .and_then(|s| s.viewers.as_ref())
+            .map(Vec::len);
+        assert_eq!(listed, Some(3));
+    }
+
+    #[test]
+    fn gs_again_while_its_answer_is_on_its_way_asks_nothing_more() {
+        let mut app = test_app("seen-again");
+        your_message_in(&mut app, false);
+        press_g_s(&mut app);
+        let asked = app.seen_asked;
+        press_g_s(&mut app);
+        assert_eq!(app.seen_asked, asked, "asked once");
+        let status = screen_rows(&mut app, 250).pop().unwrap();
+        assert!(status.contains("Asking Telegram…"), "{status}");
+    }
+
+    #[test]
+    fn the_status_bar_says_asking_only_while_the_answer_would_be_said() {
+        let mut app = test_app("seen-asking");
+        let (chat_id, id) = your_message_in(&mut app, false);
+        let asking = |app: &mut App| {
+            let status = screen_rows(app, 250).pop().unwrap();
+            status.contains("Asking Telegram…")
+        };
+        press_g_s(&mut app);
+        assert!(asking(&mut app));
+        let open = app.open.as_mut().unwrap();
+        let other = *open.messages.keys().find(|&&k| k != id).unwrap();
+        open.selected = Some(other);
+        assert!(!asking(&mut app), "moved off it");
+        app.open.as_mut().unwrap().selected = Some(id);
+        assert!(asking(&mut app), "back on it");
+        app.on_tg(deleted(chat_id, vec![id]));
+        assert!(!asking(&mut app), "deleted");
+    }
+
+    #[test]
+    fn the_message_panes_hints_name_gs() {
+        let mut app = test_app("seen-hint");
+        app.focus = Focus::Messages;
+        let status = screen_rows(&mut app, 250).pop().unwrap();
+        assert!(status.contains("gs who saw it"), "{status}");
     }
 
     #[test]

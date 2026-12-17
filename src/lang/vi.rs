@@ -586,6 +586,18 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "The message it answers was deleted" => "Tin nhắn được trả lời đã bị xóa",
         "This message wasn't sent" => "Tin nhắn này chưa gửi được",
+        "Telegram says who saw it only of your own messages" => {
+            "Telegram chỉ cho biết ai đã xem tin nhắn của chính bạn"
+        }
+        "Read: {when}" => "Đã đọc: {when}",
+        "Telegram only says who saw a message in small groups, and only for a while" => {
+            "Telegram chỉ cho biết ai đã xem tin nhắn trong nhóm nhỏ, và chỉ trong một thời gian"
+        }
+        "Read, but Telegram doesn't say when" => "Đã đọc, nhưng Telegram không cho biết lúc nào",
+        "Nobody else sees Saved Messages" => "Ngoài bạn ra, không ai xem được Tin nhắn đã lưu",
+        "A channel counts how many saw a post, not who" => {
+            "Kênh chỉ đếm số người đã xem bài, không cho biết là ai"
+        }
         "Wait until it's sent" => "Hãy đợi tin nhắn được gửi xong",
         "No reactions on this message" => "Tin nhắn này chưa có biểu cảm",
         "Telegram doesn't show who reacted here" => {
@@ -699,6 +711,13 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "This secret chat has ended" => "Cuộc trò chuyện bí mật này đã kết thúc",
         "off" => "tắt",
         "🔥 once" => "🔥 một lần",
+        // seen.rs
+        "Not read yet" => "Chưa đọc",
+        "Too old: Telegram forgot when" => "Tin đã cũ: Telegram không còn lưu thời điểm đọc",
+        "They don't share when they read messages" => "Họ không chia sẻ thời điểm đọc tin nhắn",
+        "You don't share when you read messages, so Telegram doesn't say when they do" => {
+            "Bạn không chia sẻ thời điểm đọc tin nhắn, nên Telegram cũng không cho biết của họ"
+        }
         // service.rs
         "joined via an invite link" => "đã tham gia qua liên kết mời",
         "joined, approved by an admin" => "đã tham gia, được quản trị viên phê duyệt",
@@ -896,7 +915,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Đổi cỡ các khung: h / l, = như ban đầu, lưu ngay; Esc hoặc Enter để xong"
         }
         "Quit (press again to stop waiting)" => "Thoát (nhấn lần nữa để khỏi chờ)",
-        "Quit, except while writing" => "Thoát, trừ khi đang soạn tin",
+        "Quit, except while typing" => "Thoát, trừ khi đang gõ chữ",
         "Keys work in the Cyrillic layout too: н is y, р is h; typing takes letters as they are" => {
             "Phím cũng dùng được với bàn phím chữ Kirin: н là y, р là h; khi soạn tin, chữ được giữ nguyên"
         }
@@ -962,8 +981,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Chuyển tiếp đến cuộc trò chuyện khác (album được chuyển cả bộ)"
         }
         "Edit your message" => "Chỉnh sửa tin nhắn của bạn",
-        "React, or take your reaction back (/ finds an emoji by name)" => {
-            "Thả cảm xúc, hoặc gỡ cảm xúc của bạn (/ tìm emoji theo tên tiếng Anh)"
+        "React, or take your reaction back (/ finds an emoji by name; Esc or Ctrl-c stops searching)" => {
+            "Thả cảm xúc, hoặc gỡ cảm xúc của bạn (/ tìm emoji theo tên tiếng Anh; Esc hoặc Ctrl-c để thôi tìm)"
         }
         "Take back all your reactions" => "Gỡ hết cảm xúc của bạn",
         "Join the public group or channel you're viewing" => {
@@ -975,6 +994,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Pinned messages: Enter goes to one, P unpins it" => {
             "Tin nhắn đã ghim: Enter để đi đến, P để bỏ ghim"
+        }
+        "Who has seen your message, in a small group, or when they read it, in a chat with one person" => {
+            "Ai đã xem tin nhắn của bạn trong nhóm nhỏ, hoặc họ đọc lúc nào trong cuộc trò chuyện với một người"
         }
         "List who reacted to the message, a tab per reaction (Enter writes to them)" => {
             "Xem ai đã bày tỏ cảm xúc với tin nhắn, mỗi biểu cảm một thẻ (Enter để nhắn tin cho họ)"
@@ -1068,7 +1090,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Send the sticker (as the reply, if you're replying)" => {
             "Gửi nhãn dán (làm câu trả lời nếu đang trả lời)"
         }
-        "Find stickers by emoji or word" => "Tìm nhãn dán theo emoji hoặc từ khóa",
+        "Find stickers by emoji or word; Esc or Ctrl-c stops searching" => {
+            "Tìm nhãn dán theo emoji hoặc từ khóa; Esc hoặc Ctrl-c để thôi tìm"
+        }
         "Back to writing" => "Quay lại soạn tin",
         "Photo viewer" => "Trình xem ảnh",
         "The photo before / after it in the chat" => "Ảnh trước / sau trong cuộc trò chuyện",
@@ -1128,6 +1152,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Tick a setting, or use a sound or a theme (Enter too); saved at once" => {
             "Đánh dấu một cài đặt, hoặc dùng âm thanh hay giao diện (cả Enter); lưu ngay"
         }
+        "Find a shortcut or setting by typing a word, like reply or theme. The arrow keys (or Ctrl-n / Ctrl-p) move, Ctrl-u clears the search, Esc stops searching" => {
+            "Tìm phím tắt hoặc cài đặt bằng cách gõ một từ, ví dụ trả lời hoặc giao diện. Phím mũi tên (hoặc Ctrl-n / Ctrl-p) để di chuyển, Ctrl-u xóa ô tìm, Esc để thôi tìm"
+        }
         "Switch tabs in this popup" => "Chuyển tab trong cửa sổ này",
         "Go ahead or not, when tuigram asks first" => "Đồng ý hay không, khi tuigram hỏi trước",
         // ui/info.rs
@@ -1144,8 +1171,17 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         " `Esc` close " => " `Esc` đóng ",
         " Info " => " Thông tin ",
         "Subscribers" => "Người đăng ký",
+        "Subscribers ({count})" => "Người đăng ký ({count})",
         "Members" => "Thành viên",
+        "Members ({count})" => "Thành viên ({count})",
         "Nobody to show" => "Không có ai để hiện",
+        // ui/seen.rs
+        "Seen by" => "Đã xem",
+        "Seen by ({count})" => "Đã xem ({count})",
+        "Played by" => "Đã phát",
+        "Played by ({count})" => "Đã phát ({count})",
+        "Nobody yet" => "Chưa có ai",
+        // ui/info.rs
         "secret chat" => "cuộc trò chuyện bí mật",
         "channel" => "kênh",
         "group with topics" => "nhóm có chủ đề",
@@ -1279,14 +1315,30 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         " No emoji by that name" => " Không có emoji nào tên như vậy",
         " Shortcuts " => " Phím tắt ",
         " Settings " => " Cài đặt ",
-        " `j/k` scroll · `Tab` settings · `Esc` close " => {
-            " `j/k` cuộn · `Tab` cài đặt · `Esc` đóng "
+        " `/` search · `Tab` settings · `Esc` close " => " `/` tìm · `Tab` cài đặt · `Esc` đóng ",
+        " `/` search · `Enter` or `Space` use · `Tab` shortcuts · `Esc` close " => {
+            " `/` tìm · `Enter` hoặc `Space` dùng · `Tab` phím tắt · `Esc` đóng "
         }
-        " `Enter` or `Space` use · `Tab` shortcuts · `Esc` close " => {
-            " `Enter` hoặc `Space` dùng · `Tab` phím tắt · `Esc` đóng "
+        " `/` search · `Enter` or `Space` change · `Tab` shortcuts · `Esc` close " => {
+            " `/` tìm · `Enter` hoặc `Space` thay đổi · `Tab` phím tắt · `Esc` đóng "
         }
-        " `Enter` or `Space` change · `Tab` shortcuts · `Esc` close " => {
-            " `Enter` hoặc `Space` thay đổi · `Tab` phím tắt · `Esc` đóng "
+        " `Tab` search the settings · `Esc` stop searching " => {
+            " `Tab` tìm trong cài đặt · `Esc` thôi tìm "
+        }
+        " `Tab` search the shortcuts · `Esc` stop searching " => {
+            " `Tab` tìm trong phím tắt · `Esc` thôi tìm "
+        }
+        " `Enter` use · `Tab` search the shortcuts · `Esc` stop searching " => {
+            " `Enter` dùng · `Tab` tìm trong phím tắt · `Esc` thôi tìm "
+        }
+        " `Enter` change · `Tab` search the shortcuts · `Esc` stop searching " => {
+            " `Enter` thay đổi · `Tab` tìm trong phím tắt · `Esc` thôi tìm "
+        }
+        " No shortcuts found. Press `Tab` to look in the settings" => {
+            " Không tìm thấy phím tắt nào. Nhấn `Tab` để tìm trong cài đặt"
+        }
+        " No settings found. Press `Tab` to look in the shortcuts" => {
+            " Không tìm thấy cài đặt nào. Nhấn `Tab` để tìm trong phím tắt"
         }
         " Notifications" => " Thông báo",
         "New messages, while tuigram is in the background" => {
@@ -1447,11 +1499,17 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "● Recording {length} · `V` stop · `Esc` cancel" => {
             "● Đang ghi {length} · `V` dừng · `Esc` hủy"
         }
-        "  `j/k` scroll · `Tab` settings · `Esc` close" => {
-            "  `j/k` cuộn · `Tab` cài đặt · `Esc` đóng"
+        "  type a word, like reply or theme · `arrows` scroll · `Tab` search the settings · `Esc` stop searching" => {
+            "  gõ một từ, ví dụ trả lời hoặc giao diện · `mũi tên` cuộn · `Tab` tìm trong cài đặt · `Esc` thôi tìm"
         }
-        "  `j/k` move · `Enter` or `Space` change, saved at once · `Tab` shortcuts · `Esc` close" => {
-            "  `j/k` di chuyển · `Enter` hoặc `Space` thay đổi, lưu ngay · `Tab` phím tắt · `Esc` đóng"
+        "  type a word, like reply or theme · `arrows` move · `Tab` search the shortcuts · `Esc` stop searching" => {
+            "  gõ một từ, ví dụ trả lời hoặc giao diện · `mũi tên` di chuyển · `Tab` tìm trong phím tắt · `Esc` thôi tìm"
+        }
+        "  `/` search · `j/k` scroll · `Tab` settings · `Esc` close" => {
+            "  `/` tìm · `j/k` cuộn · `Tab` cài đặt · `Esc` đóng"
+        }
+        "  `/` search · `j/k` move · `Enter` or `Space` change, saved at once · `Tab` shortcuts · `Esc` close" => {
+            "  `/` tìm · `j/k` di chuyển · `Enter` hoặc `Space` thay đổi, lưu ngay · `Tab` phím tắt · `Esc` đóng"
         }
         "  `j/k` choose · `Enter` delete · `Esc` cancel" => {
             "  `j/k` chọn · `Enter` xóa · `Esc` hủy"
@@ -1540,8 +1598,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  you're not in this chat · `J` join · `j/k` newer/older · `Enter` open/play media · `s` find anyone · `h` back" => {
             "  bạn không ở trong cuộc trò chuyện này · `J` tham gia · `j/k` mới hơn/cũ hơn · `Enter` mở/phát · `s` tìm bất kỳ ai · `h` quay lại"
         }
-        "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gr` who reacted · `gu/gm/gM` unread/mention · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
-            "  `j/k` mới hơn/cũ hơn · `y` sao chép · `r` trả lời · `f` chuyển tiếp · `R` thả cảm xúc · `X` gỡ cảm xúc · `e` chỉnh sửa · `d` xóa · `P` ghim · `gp` tin đã ghim · `gr` ai đã thả cảm xúc · `gu/gm/gM` chưa đọc/nhắc đến · `Enter` mở/phát · `i` soạn tin · `a` đính kèm · `V` ghi âm · `p` dán · `/` tìm · `s` tìm bất kỳ ai · `I` thông tin · `gg/G` cũ nhất/mới nhất · `h` quay lại · `Ctrl-r` đổi cỡ · `:` lệnh · `?` trợ giúp · `q` thoát"
+        "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gr` who reacted · `gs` who saw it · `gu/gm/gM` unread/mention · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
+            "  `j/k` mới hơn/cũ hơn · `y` sao chép · `r` trả lời · `f` chuyển tiếp · `R` thả cảm xúc · `X` gỡ cảm xúc · `e` chỉnh sửa · `d` xóa · `P` ghim · `gp` tin đã ghim · `gr` ai đã thả cảm xúc · `gs` ai đã xem · `gu/gm/gM` chưa đọc/nhắc đến · `Enter` mở/phát · `i` soạn tin · `a` đính kèm · `V` ghi âm · `p` dán · `/` tìm · `s` tìm bất kỳ ai · `I` thông tin · `gg/G` cũ nhất/mới nhất · `h` quay lại · `Ctrl-r` đổi cỡ · `:` lệnh · `?` trợ giúp · `q` thoát"
         }
         "  type an emoji or a word, like cat · `arrows` choose · `Enter` send · `Esc` back" => {
             "  gõ emoji hoặc một từ, ví dụ cat · `mũi tên` chọn · `Enter` gửi · `Esc` quay lại"
@@ -1574,6 +1632,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  Downloading… opens when done" => "  Đang tải xuống… sẽ mở khi xong",
         "  Downloading… copies when done" => "  Đang tải xuống… sẽ sao chép khi xong",
         "  Reading the clipboard…" => "  Đang đọc clipboard…",
+        "  Asking Telegram…" => "  Đang hỏi Telegram…",
         "Looking for" => "Đang tìm",
         " (Esc stops)" => " (Esc để dừng)",
         "  Opening the web app… (Esc stops)" => "  Đang mở ứng dụng web… (Esc để dừng)",

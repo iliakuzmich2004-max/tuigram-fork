@@ -265,6 +265,18 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Nothing to go forward to" => "Некуда идти вперёд",
         "Wait until it's sent" => "Дождитесь отправки",
         "This message wasn't sent" => "Это сообщение не отправлено",
+        "Telegram says who saw it only of your own messages" => {
+            "Telegram показывает, кто видел, только для ваших сообщений"
+        }
+        "Read: {when}" => "Прочитано: {when}",
+        "Telegram only says who saw a message in small groups, and only for a while" => {
+            "Telegram показывает, кто видел сообщение, только в небольших группах и недолго"
+        }
+        "Read, but Telegram doesn't say when" => "Прочитано, но Telegram не сообщает когда",
+        "Nobody else sees Saved Messages" => "Избранное не видит никто, кроме вас",
+        "A channel counts how many saw a post, not who" => {
+            "Канал считает, сколько людей видели пост, но не показывает кто"
+        }
         "You can't pin messages here" => "Здесь нельзя закреплять сообщения",
         "No pinned messages in this chat" => "В этом чате нет закреплённых сообщений",
         "Downloading to show in the file manager…" => {
@@ -718,6 +730,13 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "This secret chat has ended" => "Этот секретный чат завершён",
         "off" => "выкл",
         "🔥 once" => "🔥 один раз",
+        // seen.rs
+        "Not read yet" => "Ещё не прочитано",
+        "Too old: Telegram forgot when" => "Слишком давно: Telegram уже не помнит, когда",
+        "They don't share when they read messages" => "Собеседник скрывает, когда читает сообщения",
+        "You don't share when you read messages, so Telegram doesn't say when they do" => {
+            "Вы скрываете, когда читаете сообщения, поэтому Telegram не показывает это и у других"
+        }
         // service.rs
         "joined via an invite link" => "вступил(а) в группу по ссылке-приглашению",
         "you|joined via an invite link" => "вступили в группу по ссылке-приглашению",
@@ -953,7 +972,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Ширина панелей: h / l, = как было, сохраняется сразу; Esc или Enter — готово"
         }
         "Quit (press again to stop waiting)" => "Выход (ещё раз — не ждать)",
-        "Quit, except while writing" => "Выход, кроме режима набора текста",
+        "Quit, except while typing" => "Выход, кроме как при вводе текста",
         "Keys work in the Cyrillic layout too: н is y, р is h; typing takes letters as they are" => {
             "Клавиши работают и в русской раскладке: н — это y, р — это h; при наборе текста буквы как есть"
         }
@@ -1013,8 +1032,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Переслать в другой чат (альбом — целиком)"
         }
         "Edit your message" => "Изменить своё сообщение",
-        "React, or take your reaction back (/ finds an emoji by name)" => {
-            "Реакция или снять свою (/ ищет эмодзи по имени)"
+        "React, or take your reaction back (/ finds an emoji by name; Esc or Ctrl-c stops searching)" => {
+            "Реакция или снять свою (/ ищет эмодзи по имени; Esc или Ctrl-c завершает поиск)"
         }
         "Take back all your reactions" => "Снять все свои реакции",
         "Join the public group or channel you're viewing" => {
@@ -1026,6 +1045,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Pinned messages: Enter goes to one, P unpins it" => {
             "Закреплённые: Enter — перейти, P — открепить"
+        }
+        "Who has seen your message, in a small group, or when they read it, in a chat with one person" => {
+            "Кто видел ваше сообщение в небольшой группе, или когда его прочитали в чате с одним человеком"
         }
         "List who reacted to the message, a tab per reaction (Enter writes to them)" => {
             "Показать, кто отреагировал на сообщение, по вкладке на реакцию (Enter — написать им)"
@@ -1113,7 +1135,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Send the sticker (as the reply, if you're replying)" => {
             "Отправить стикер (ответом, если вы отвечаете)"
         }
-        "Find stickers by emoji or word" => "Найти стикеры по эмодзи или слову",
+        "Find stickers by emoji or word; Esc or Ctrl-c stops searching" => {
+            "Найти стикеры по эмодзи или слову; Esc или Ctrl-c завершает поиск"
+        }
         "Back to writing" => "Назад к набору текста",
         "Photo viewer" => "Просмотр фото",
         "The photo before / after it in the chat" => "Фото до / после в чате",
@@ -1173,6 +1197,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Tick a setting, or use a sound or a theme (Enter too); saved at once" => {
             "Отметить настройку или применить звук или тему (Enter тоже); сохраняется сразу"
         }
+        "Find a shortcut or setting by typing a word, like reply or theme. The arrow keys (or Ctrl-n / Ctrl-p) move, Ctrl-u clears the search, Esc stops searching" => {
+            "Найти клавишу или настройку: введите слово, например ответить или тема. Стрелки (или Ctrl-n / Ctrl-p) перемещают, Ctrl-u очищает поиск, Esc завершает поиск"
+        }
         "Switch tabs in this popup" => "Вкладки этого окна",
         "Go ahead or not, when tuigram asks first" => {
             "Согласиться или нет, когда tuigram сначала спрашивает"
@@ -1191,8 +1218,17 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         " `Esc` close " => " `Esc` закрыть ",
         " Info " => " Информация ",
         "Subscribers" => "Подписчики",
+        "Subscribers ({count})" => "Подписчики ({count})",
         "Members" => "Участники",
+        "Members ({count})" => "Участники ({count})",
         "Nobody to show" => "Некого показать",
+        // ui/seen.rs
+        "Seen by" => "Просмотрели",
+        "Seen by ({count})" => "Просмотрели ({count})",
+        "Played by" => "Воспроизвели",
+        "Played by ({count})" => "Воспроизвели ({count})",
+        "Nobody yet" => "Пока никто",
+        // ui/info.rs
         "secret chat" => "секретный чат",
         "channel" => "канал",
         "group with topics" => "группа с темами",
@@ -1328,14 +1364,32 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         " No emoji by that name" => " Нет эмодзи с таким именем",
         " Shortcuts " => " Клавиши ",
         " Settings " => " Настройки ",
-        " `j/k` scroll · `Tab` settings · `Esc` close " => {
-            " `j/k` листать · `Tab` настройки · `Esc` закрыть "
+        " `/` search · `Tab` settings · `Esc` close " => {
+            " `/` поиск · `Tab` настройки · `Esc` закрыть "
         }
-        " `Enter` or `Space` use · `Tab` shortcuts · `Esc` close " => {
-            " `Enter` или `Space` выбрать · `Tab` клавиши · `Esc` закрыть "
+        " `/` search · `Enter` or `Space` use · `Tab` shortcuts · `Esc` close " => {
+            " `/` поиск · `Enter` или `Space` выбрать · `Tab` клавиши · `Esc` закрыть "
         }
-        " `Enter` or `Space` change · `Tab` shortcuts · `Esc` close " => {
-            " `Enter` или `Space` изменить · `Tab` клавиши · `Esc` закрыть "
+        " `/` search · `Enter` or `Space` change · `Tab` shortcuts · `Esc` close " => {
+            " `/` поиск · `Enter` или `Space` изменить · `Tab` клавиши · `Esc` закрыть "
+        }
+        " `Tab` search the settings · `Esc` stop searching " => {
+            " `Tab` искать в настройках · `Esc` закончить поиск "
+        }
+        " `Tab` search the shortcuts · `Esc` stop searching " => {
+            " `Tab` искать среди клавиш · `Esc` закончить поиск "
+        }
+        " `Enter` use · `Tab` search the shortcuts · `Esc` stop searching " => {
+            " `Enter` выбрать · `Tab` искать среди клавиш · `Esc` закончить поиск "
+        }
+        " `Enter` change · `Tab` search the shortcuts · `Esc` stop searching " => {
+            " `Enter` изменить · `Tab` искать среди клавиш · `Esc` закончить поиск "
+        }
+        " No shortcuts found. Press `Tab` to look in the settings" => {
+            " Таких клавиш нет. Нажмите `Tab`, чтобы искать в настройках"
+        }
+        " No settings found. Press `Tab` to look in the shortcuts" => {
+            " Таких настроек нет. Нажмите `Tab`, чтобы искать среди клавиш"
         }
         " Language" => " Язык",
         " Notifications" => " Уведомления",
@@ -1501,11 +1555,17 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "● Recording {length} · `V` stop · `Esc` cancel" => {
             "● Запись {length} · `V` стоп · `Esc` отмена"
         }
-        "  `j/k` scroll · `Tab` settings · `Esc` close" => {
-            "  `j/k` листать · `Tab` настройки · `Esc` закрыть"
+        "  type a word, like reply or theme · `arrows` scroll · `Tab` search the settings · `Esc` stop searching" => {
+            "  введите слово, например ответить или тема · `стрелки` листать · `Tab` искать в настройках · `Esc` закончить поиск"
         }
-        "  `j/k` move · `Enter` or `Space` change, saved at once · `Tab` shortcuts · `Esc` close" => {
-            "  `j/k` перемещение · `Enter` или `Space` изменить, сохраняется сразу · `Tab` клавиши · `Esc` закрыть"
+        "  type a word, like reply or theme · `arrows` move · `Tab` search the shortcuts · `Esc` stop searching" => {
+            "  введите слово, например ответить или тема · `стрелки` перемещение · `Tab` искать среди клавиш · `Esc` закончить поиск"
+        }
+        "  `/` search · `j/k` scroll · `Tab` settings · `Esc` close" => {
+            "  `/` поиск · `j/k` листать · `Tab` настройки · `Esc` закрыть"
+        }
+        "  `/` search · `j/k` move · `Enter` or `Space` change, saved at once · `Tab` shortcuts · `Esc` close" => {
+            "  `/` поиск · `j/k` перемещение · `Enter` или `Space` изменить, сохраняется сразу · `Tab` клавиши · `Esc` закрыть"
         }
         "  `j/k` choose · `Enter` delete · `Esc` cancel" => {
             "  `j/k` выбор · `Enter` удалить · `Esc` отмена"
@@ -1594,8 +1654,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  you're not in this chat · `J` join · `j/k` newer/older · `Enter` open/play media · `s` find anyone · `h` back" => {
             "  вы не в этом чате · `J` вступить · `j/k` новее/старее · `Enter` открыть/играть · `s` найти любого · `h` назад"
         }
-        "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gr` who reacted · `gu/gm/gM` unread/mention · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
-            "  `j/k` новее/старее · `y` скопировать · `r` ответить · `f` переслать · `R` реакция · `X` снять реакцию · `e` изменить · `d` удалить · `P` закрепить · `gp` закреплённые · `gr` кто отреагировал · `gu/gm/gM` непрочитанное/упоминание · `Enter` открыть/играть · `i` написать · `a` прикрепить · `V` записать · `p` вставить · `/` поиск · `s` найти любого · `I` инфо · `gg/G` старейшее/новейшее · `h` назад · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
+        "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gr` who reacted · `gs` who saw it · `gu/gm/gM` unread/mention · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
+            "  `j/k` новее/старее · `y` скопировать · `r` ответить · `f` переслать · `R` реакция · `X` снять реакцию · `e` изменить · `d` удалить · `P` закрепить · `gp` закреплённые · `gr` кто отреагировал · `gs` кто видел · `gu/gm/gM` непрочитанное/упоминание · `Enter` открыть/играть · `i` написать · `a` прикрепить · `V` записать · `p` вставить · `/` поиск · `s` найти любого · `I` инфо · `gg/G` старейшее/новейшее · `h` назад · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
         }
         "  type an emoji or a word, like cat · `arrows` choose · `Enter` send · `Esc` back" => {
             "  эмодзи или слово, например кот · `стрелки` выбор · `Enter` отправить · `Esc` назад"
@@ -1628,6 +1688,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  Downloading… opens when done" => "  Скачивание… откроется по готовности",
         "  Downloading… copies when done" => "  Скачивание… скопируется по готовности",
         "  Reading the clipboard…" => "  Чтение буфера обмена…",
+        "  Asking Telegram…" => "  Спрашиваю Telegram…",
         "Looking for" => "Поиск:",
         " (Esc stops)" => " (Esc — стоп)",
         "  Opening the web app… (Esc stops)" => "  Мини-приложение открывается… (Esc — стоп)",
