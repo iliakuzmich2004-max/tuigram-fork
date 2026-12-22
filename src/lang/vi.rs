@@ -97,10 +97,21 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Set how long messages in a secret chat last once seen" => {
             "Hẹn giờ tự hủy tin nhắn trong cuộc trò chuyện bí mật, tính từ lúc được xem"
         }
-        "No unread mentions" => "Không có lượt nhắc đến chưa đọc",
         "Nobody mentioned you here" => "Chưa ai nhắc đến bạn ở đây",
         "No older mentions" => "Không có lượt nhắc đến cũ hơn",
         "No newer mentions" => "Không có lượt nhắc đến mới hơn",
+        "Nobody reacted to you here" => "Chưa ai thả cảm xúc cho bạn ở đây",
+        "No older reactions" => "Không có cảm xúc cũ hơn",
+        "No newer reactions" => "Không có cảm xúc mới hơn",
+        "No reactions on the nearest {count} of your messages" => {
+            "Không có cảm xúc nào trong {count} tin nhắn gần nhất của bạn tính từ con trỏ"
+        }
+        "Press gm on a topic to go to its mentions" => {
+            "Nhấn gm trên một chủ đề để xem các lượt nhắc đến bạn"
+        }
+        "Press ge on a topic to go to its reactions" => {
+            "Nhấn ge trên một chủ đề để xem các cảm xúc trong đó"
+        }
         "Waiting for network…" => "Đang chờ mạng…",
         "Connecting to the proxy…" => "Đang kết nối tới proxy…",
         "Updating…" => "Đang cập nhật…",
@@ -246,6 +257,48 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Messages can't be scheduled in secret chats" => {
             "Không thể hẹn giờ tin nhắn trong cuộc trò chuyện bí mật"
         }
+        "Messages waiting to be sent: cancel one, or send it now" => {
+            "Tin nhắn hẹn giờ đang chờ gửi: hủy hoặc gửi ngay"
+        }
+        "delete it" => "xóa",
+        "send it now" => "gửi ngay",
+        "Open a chat to see its scheduled messages" => {
+            "Hãy mở một cuộc trò chuyện để xem tin nhắn hẹn giờ trong đó"
+        }
+        "That scheduled message was sent, cancelled or changed meanwhile" => {
+            "Tin nhắn hẹn giờ đó vừa được gửi, bị hủy hoặc bị thay đổi"
+        }
+        "More would go out with it now: press Enter again" => {
+            "Giờ sẽ có thêm tin khác được gửi cùng: nhấn Enter lại"
+        }
+        "The list is loading again: try in a moment" => {
+            "Danh sách đang được tải lại: chờ một chút rồi thử lại"
+        }
+        "The list is loading again: press y in a moment" => {
+            "Danh sách đang được tải lại: chờ một chút rồi nhấn y"
+        }
+        "It's still on its way to Telegram" => "Tin nhắn này vẫn đang được gửi lên Telegram",
+        "Any others forwarded with it go too." => {
+            "Nếu có tin khác được chuyển tiếp cùng, chúng cũng được gửi."
+        }
+        "It may be for any topic of this forum." => {
+            "Tin này có thể thuộc bất kỳ chủ đề nào của diễn đàn này."
+        }
+        "It repeats: Telegram then schedules the next one." => {
+            "Tin này lặp lại: sau đó Telegram sẽ hẹn giờ cho lần tiếp theo."
+        }
+        "It repeats: every later one is cancelled too." => {
+            "Tin này lặp lại: mọi lần gửi sau cũng bị hủy."
+        }
+        "The rest of its album goes with it." => "Cả album chứa tin này cũng được gửi theo.",
+        "Scheduled: {when}" => "Hẹn gửi: {when}",
+        "Couldn't list the scheduled messages: {why}" => {
+            "Không lấy được danh sách tin nhắn hẹn giờ: {why}"
+        }
+        "Send this scheduled message now?" => "Gửi ngay tin nhắn hẹn giờ này?",
+        "It goes out now instead." => "Tin sẽ được gửi ngay, không chờ đến giờ hẹn.",
+        "Cancel this scheduled message?" => "Hủy tin nhắn hẹn giờ này?",
+        "It's deleted without being sent." => "Tin sẽ bị xóa mà không được gửi.",
         "Bots can't be in secret chats" => "Bot không thể tham gia cuộc trò chuyện bí mật",
         "Start a secret chat?" => "Bắt đầu cuộc trò chuyện bí mật?",
         "Open a secret chat first (:secret starts one)" => {
@@ -673,6 +726,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Giờ gửi viết như 18:30, 2026-12-31 09:00 hoặc +45 phút, không phải \"{input}\""
         }
         "That time has already passed" => "Thời điểm đó đã qua rồi",
+        "{when}, repeating" => "{when}, lặp lại",
+        "when online" => "khi người đó trực tuyến",
         // record.rs
         "the file can't be made" => "không tạo được tệp",
         "the file can't be written" => "không ghi được vào tệp",
@@ -896,8 +951,14 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         // ui/help.rs
         "Everywhere" => "Mọi nơi",
         "This help, and settings" => "Trợ giúp này và cài đặt",
-        "Type a command: info, poll, secret, key, timer, schedule, leave, proxy or logout" => {
-            "Gõ lệnh: info, poll, secret, key, timer, schedule, leave, proxy hoặc logout"
+        "Type a command: info, poll, secret, key, timer, schedule, scheduled, leave, proxy or logout" => {
+            "Gõ lệnh: info, poll, secret, key, timer, schedule, scheduled, leave, proxy hoặc logout"
+        }
+        "Scheduled messages (:scheduled)" => "Tin nhắn hẹn giờ (:scheduled)",
+        "First / last" => "Đầu tiên / cuối cùng",
+        "Send it now (asks first)" => "Gửi ngay (hỏi trước)",
+        "Cancel it: it's deleted unsent (asks first)" => {
+            "Hủy: tin bị xóa mà không được gửi (hỏi trước)"
         }
         "Send what's written later: HH:MM, YYYY-MM-DD HH:MM or +N minutes" => {
             "Gửi nội dung đã viết muộn hơn: HH:MM, YYYY-MM-DD HH:MM hoặc +N phút"
@@ -933,6 +994,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Open the chat at a message that mentions you" => {
             "Mở cuộc trò chuyện tại tin nhắn nhắc đến bạn"
         }
+        "Open the chat at a message of yours with reactions" => {
+            "Mở cuộc trò chuyện tại tin nhắn của bạn có cảm xúc"
+        }
         "Next / previous folder, then the archive" => "Thư mục sau / trước, rồi đến lưu trữ",
         "Filter chats by name" => "Lọc cuộc trò chuyện theo tên",
         "Pin or unpin the chat (on all your devices)" => {
@@ -952,6 +1016,10 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Mở tin nhắn của chủ đề (Enter / h nếu danh sách ở bên phải)"
         }
         "Open the topic and write" => "Mở chủ đề và soạn tin",
+        "Open the topic at a message that mentions you" => "Mở chủ đề tại tin nhắn nhắc đến bạn",
+        "Open the topic at a message of yours with reactions" => {
+            "Mở chủ đề tại tin nhắn của bạn có cảm xúc"
+        }
         "Mark the topic as read (asks first)" => "Đánh dấu chủ đề là đã đọc (hỏi trước)",
         "Resize the topics pane: h / l, = as at first" => {
             "Đổi cỡ khung chủ đề: h / l, = như ban đầu"
@@ -1016,6 +1084,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Go to the oldest unread message that mentions you or answers yours (@ in the chat list), and seeing it reads it; once you've seen them all, to the one before / after the cursor" => {
             "Đến tin nhắn chưa đọc cũ nhất nhắc đến bạn hoặc trả lời tin nhắn của bạn (@ trong danh sách trò chuyện), xem là đã đọc; khi đã xem hết, đến tin trước / sau con trỏ"
+        }
+        "Go to the oldest message of yours with reactions you haven't seen (❤ in the chat list), and seeing it reads them; once you've seen them all, to the one before / after the cursor" => {
+            "Đến tin nhắn cũ nhất của bạn có cảm xúc chưa xem (❤ trong danh sách trò chuyện), mở ra là tính đã xem; khi đã xem hết, đến tin trước / sau con trỏ"
         }
         "Forward again, as Ctrl-i (most terminals send Ctrl-i as Tab)" => {
             "Tiến tới lại, như Ctrl-i (đa số terminal gửi Ctrl-i thành Tab)"
@@ -1190,6 +1261,12 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Played by" => "Đã phát",
         "Played by ({count})" => "Đã phát ({count})",
         "Nobody yet" => "Chưa có ai",
+        // ui/scheduled.rs
+        "Scheduled messages" => "Tin nhắn hẹn giờ",
+        " `Enter` send now · `d` cancel · `Esc` close " => {
+            " `Enter` gửi ngay · `d` hủy · `Esc` đóng "
+        }
+        "No messages are waiting to be sent here" => "Không có tin nhắn nào đang chờ gửi ở đây",
         // ui/info.rs
         "secret chat" => "cuộc trò chuyện bí mật",
         "channel" => "kênh",
@@ -1600,6 +1677,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  `j/k` choose · `Enter` go to it · `P` unpin it · `Esc` close" => {
             "  `j/k` chọn · `Enter` đi đến · `P` bỏ ghim · `Esc` đóng"
         }
+        "  `j/k` choose · `Enter` send it now · `d` cancel it · `Esc` close" => {
+            "  `j/k` chọn · `Enter` gửi ngay · `d` hủy · `Esc` đóng"
+        }
         "  `j/k` choose · `Enter` go to it · `O` show the file · `Esc` close" => {
             "  `j/k` chọn · `Enter` đi đến · `O` hiện tệp · `Esc` đóng"
         }
@@ -1645,8 +1725,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  you're not in this chat · `J` join · `j/k` newer/older · `Enter` open/play media · `s` find anyone · `h` back" => {
             "  bạn không ở trong cuộc trò chuyện này · `J` tham gia · `j/k` mới hơn/cũ hơn · `Enter` mở/phát · `s` tìm bất kỳ ai · `h` quay lại"
         }
-        "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gr` who reacted · `gs` who saw it · `gu/gm/gM` unread/mention · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
-            "  `j/k` mới hơn/cũ hơn · `y` sao chép · `r` trả lời · `f` chuyển tiếp · `R` thả cảm xúc · `X` gỡ cảm xúc · `e` chỉnh sửa · `d` xóa · `P` ghim · `gp` tin đã ghim · `gr` ai đã thả cảm xúc · `gs` ai đã xem · `gu/gm/gM` chưa đọc/nhắc đến · `Enter` mở/phát · `i` soạn tin · `a` đính kèm · `V` ghi âm · `p` dán · `/` tìm · `s` tìm bất kỳ ai · `I` thông tin · `gg/G` cũ nhất/mới nhất · `h` quay lại · `Ctrl-r` đổi cỡ · `:` lệnh · `?` trợ giúp · `q` thoát"
+        "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gr` who reacted · `gs` who saw it · `gu/gm/gM/ge/gE` unread/mention/reaction · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
+            "  `j/k` mới hơn/cũ hơn · `y` sao chép · `r` trả lời · `f` chuyển tiếp · `R` thả cảm xúc · `X` gỡ cảm xúc · `e` chỉnh sửa · `d` xóa · `P` ghim · `gp` tin đã ghim · `gr` ai đã thả cảm xúc · `gs` ai đã xem · `gu/gm/gM/ge/gE` chưa đọc/nhắc đến/cảm xúc · `Enter` mở/phát · `i` soạn tin · `a` đính kèm · `V` ghi âm · `p` dán · `/` tìm · `s` tìm bất kỳ ai · `I` thông tin · `gg/G` cũ nhất/mới nhất · `h` quay lại · `Ctrl-r` đổi cỡ · `:` lệnh · `?` trợ giúp · `q` thoát"
         }
         "  type an emoji or a word, like cat · `arrows` choose · `Enter` send · `Esc` back" => {
             "  gõ emoji hoặc một từ, ví dụ cat · `mũi tên` chọn · `Enter` gửi · `Esc` quay lại"
@@ -1673,6 +1753,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "  `Enter` gửi · `Alt-Enter` hoặc `Ctrl-j` xuống dòng · `Tab` nhãn dán · `Ctrl-v` dán ảnh hoặc tệp · `Esc` chế độ thường"
         }
         "`gm` mention" => "`gm` lượt nhắc đến",
+        "`ge` reaction" => "`ge` cảm xúc",
         "`Enter` send again" => "`Enter` gửi lại",
         "`Tab` post" => "`Tab` bài đăng",
         "`l` comments" => "`l` bình luận",

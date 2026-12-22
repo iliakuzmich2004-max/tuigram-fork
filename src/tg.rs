@@ -101,6 +101,19 @@ pub enum TgEvent {
         request: u32,
         messages: Option<Vec<types::Message>>,
     },
+    /// A chat's messages waiting to be sent, for request number `request`,
+    /// or why TDLib couldn't send them, said only if it's still awaited.
+    Scheduled {
+        chat_id: i64,
+        request: u32,
+        messages: Result<Vec<types::Message>, String>,
+    },
+    /// TDLib is done with sending this scheduled message now, sent or not;
+    /// why not comes before it, as [`TgEvent::Error`].
+    ScheduledSent {
+        chat_id: i64,
+        message_id: i64,
+    },
     /// A page of a forum's topics, for request number `request`; `None`
     /// if TDLib couldn't send it.
     Topics {
@@ -253,13 +266,15 @@ pub enum TgEvent {
         invite: Invite,
     },
     /// Messages in a chat, or a forum's topic, that mention you or answer
-    /// yours, as `ask` asked for them, for `gm` and `gM`; `None` if TDLib
-    /// couldn't say.
+    /// yours, or yours with unseen reactions, as `ask` asked for them, for
+    /// `gm`, `gM` and `ge`; `None` if TDLib couldn't say.
     Mentions {
         chat_id: i64,
         topic: Option<i32>,
         ask: Mentions,
         ids: Option<Vec<i64>>,
+        /// None was found within [`REACTED_WITHIN`], and there's more.
+        cut: bool,
     },
     /// What a chat is, for the `I` popup; `None` if TDLib couldn't say.
     ChatInfo {
@@ -344,7 +359,7 @@ pub enum Topic {
 }
 
 /// Which messages that mention you, or answer yours, `gm` and `gM` ask
-/// for.
+/// for, or which of yours with reactions `ge` and `gE` do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mentions {
     /// The ones you haven't seen.
@@ -353,6 +368,13 @@ pub enum Mentions {
     Before(i64),
     /// Seen or not, newer than this message.
     After(i64),
+    /// Yours with reactions you haven't seen.
+    Reactions,
+    /// Yours others reacted to, seen or not, older than this message; 0 for
+    /// the newest of all.
+    ReactedBefore(i64),
+    /// Yours others reacted to, seen or not, newer than this message.
+    ReactedAfter(i64),
 }
 
 impl Mentions {
@@ -361,9 +383,27 @@ impl Mentions {
     pub fn pick(self, ids: &[i64]) -> Option<i64> {
         let ids = ids.iter().copied();
         match self {
-            Mentions::Unread => ids.min(),
-            Mentions::Before(from) => ids.filter(|&id| from == 0 || id < from).max(),
-            Mentions::After(from) => ids.filter(|&id| id > from).min(),
+            Mentions::Unread | Mentions::Reactions => ids.min(),
+            Mentions::Before(from) | Mentions::ReactedBefore(from) => {
+                ids.filter(|&id| from == 0 || id < from).max()
+            }
+            Mentions::After(from) | Mentions::ReactedAfter(from) => {
+                ids.filter(|&id| id > from).min()
+            }
+        }
+    }
+}
+
+impl Mentions {
+    /// Where to ask for the next page from, after one from `from` with
+    /// `ids`; 0 when there's none. TDLib names only the next `older` one.
+    pub fn next_page(self, from: i64, ids: &[i64], older: i64) -> i64 {
+        match self {
+            Mentions::After(_) | Mentions::ReactedAfter(_) => {
+                let newest = ids.iter().copied().max();
+                newest.filter(|&id| id > from).unwrap_or(0)
+            }
+            _ => older,
         }
     }
 }
@@ -411,8 +451,13 @@ const LOCAL_SENDER_PAGES: usize = 10;
 /// Stickers a search in the sticker panel asks for.
 const STICKER_SEARCH_LIMIT: i32 = 100;
 /// Mentions `gm` and `gM` ask for at once, TDLib's most: `gm` goes to
-/// the oldest unseen one.
+/// the oldest unseen one, as `ge` to the oldest unseen reactions.
 const MENTIONS_PAGE: i32 = 100;
+/// Pages of unseen ones asked for at most, to reach the oldest, or of your
+/// messages, to reach one with reactions.
+const MENTIONS_PAGES: usize = 10;
+/// How many of your messages `ge` and `gE` look through at most.
+pub const REACTED_WITHIN: usize = MENTIONS_PAGES * MENTIONS_PAGE as usize;
 /// Members an `@` completion asks for.
 const MEMBER_SEARCH_LIMIT: i32 = 20;
 /// Contacts a search in the `s` picker asks for.
@@ -1014,60 +1059,133 @@ impl Tg {
         });
     }
 
+    /// Fetches a chat's scheduled messages, as [`TgEvent::Scheduled`]
+    /// numbered `request`.
+    pub fn scheduled_messages(&self, chat_id: i64, request: u32) {
+        let tx = self.tx.clone();
+        let client_id = self.client_id;
+        self.task(async move {
+            let messages = functions::get_chat_scheduled_messages(chat_id, client_id)
+                .await
+                .map(|enums::Messages::Messages(found)| {
+                    found.messages.into_iter().flatten().collect()
+                })
+                .map_err(|e| e.message);
+            let _ = tx.send(TgEvent::Scheduled {
+                chat_id,
+                request,
+                messages,
+            });
+        });
+    }
+
+    /// Sends a scheduled message now. TDLib deletes the scheduled one
+    /// (`updateDeleteMessages`) and the chat gets it as a new message.
+    pub fn send_scheduled_now(&self, chat_id: i64, message_id: i64) {
+        let tx = self.tx.clone();
+        let client_id = self.client_id;
+        self.task(async move {
+            let sent =
+                functions::edit_message_scheduling_state(chat_id, message_id, None, client_id);
+            if let Err(e) = sent.await {
+                let _ = tx.send(TgEvent::Error(e.message));
+            }
+            let _ = tx.send(TgEvent::ScheduledSent {
+                chat_id,
+                message_id,
+            });
+        });
+    }
+
     /// Asks for messages that mention you, or answer yours, in a chat or
     /// one of a forum's topics: those you haven't seen, or a page of all of
-    /// them from a message on, older or newer. The answer is
-    /// [`TgEvent::Mentions`].
-    /// `general` is the forum's General topic, where messages TDLib names
-    /// no topic for are.
-    pub fn mentions(&self, chat_id: i64, topic: Option<i32>, general: i32, ask: Mentions) {
+    /// them from a message on, older or newer; or the same of yours with
+    /// reactions. The answer is [`TgEvent::Mentions`]. `general` is the
+    /// forum's General topic, where messages TDLib names no topic for are,
+    /// and `me` your user id.
+    pub fn mentions(&self, chat_id: i64, topic: Option<i32>, general: i32, me: i64, ask: Mentions) {
+        use enums::SearchMessagesFilter as Filter;
         let tx = self.tx.clone();
         let client_id = self.client_id;
         // A negative offset adds that many messages newer than `from`.
-        let (filter, from, offset) = match ask {
-            Mentions::Unread => (enums::SearchMessagesFilter::UnreadMention, 0, 0),
-            Mentions::Before(id) => (enums::SearchMessagesFilter::Mention, id, 0),
-            Mentions::After(id) => (enums::SearchMessagesFilter::Mention, id, 1 - MENTIONS_PAGE),
+        let newer = 1 - MENTIONS_PAGE;
+        let (filter, mut from, offset) = match ask {
+            Mentions::Unread => (Some(Filter::UnreadMention), 0, 0),
+            Mentions::Before(id) => (Some(Filter::Mention), id, 0),
+            Mentions::After(id) => (Some(Filter::Mention), id, newer),
+            Mentions::Reactions => (Some(Filter::UnreadReaction), 0, 0),
+            Mentions::ReactedBefore(id) => (None, id, 0),
+            Mentions::ReactedAfter(id) => (None, id, newer),
+        };
+        // TDLib can't search for reactions seen: your messages are asked
+        // for, and those with some kept, up to the page with the nearest.
+        let mine = filter.is_none().then(|| user_sender(me));
+        // TDLib finds the newest first, and the oldest unseen one is wanted.
+        let pages = match ask {
+            Mentions::Before(_) | Mentions::After(_) => 1,
+            _ => MENTIONS_PAGES,
         };
         self.task(async move {
-            let search = |topic| {
+            let search = |topic, from| {
                 functions::search_chat_messages(
                     chat_id,
                     forum_topic(topic),
                     String::new(),
-                    None,
+                    mine.clone(),
                     from,
                     offset,
                     MENTIONS_PAGE,
-                    Some(filter.clone()),
+                    filter.clone(),
                     client_id,
                 )
             };
             // TDLib may not narrow these filters to a topic: then the
             // forum's are asked for, and the topic's kept.
-            let mut result = search(topic).await;
-            if result.is_err() && topic.is_some() {
-                result = search(None).await;
-            }
-            let ids = match result {
-                Ok(enums::FoundChatMessages::FoundChatMessages(found)) => Some(
-                    found
-                        .messages
-                        .iter()
-                        .filter(|m| topic.is_none_or(|t| topic_of(m, general) == t))
-                        .map(|m| m.id)
-                        .collect(),
-                ),
-                Err(e) => {
-                    let _ = tx.send(TgEvent::Error(e.message));
-                    None
+            let mut narrowed = topic;
+            let mut ids = Vec::new();
+            let (mut failed, mut more) = (false, true);
+            for page in 0..pages {
+                let mut result = search(narrowed, from).await;
+                if page == 0 && result.is_err() && topic.is_some() {
+                    narrowed = None;
+                    result = search(None, from).await;
                 }
-            };
+                match result {
+                    Ok(enums::FoundChatMessages::FoundChatMessages(found)) => {
+                        let here = found
+                            .messages
+                            .iter()
+                            .filter(|m| topic.is_none_or(|t| topic_of(m, general) == t))
+                            .filter(|m| {
+                                mine.as_ref().is_none_or(|me| {
+                                    let info = m.interaction_info.as_ref();
+                                    sender_matches(&m.sender_id, me)
+                                        && reactions::from_others(&reactions::from_info(info))
+                                })
+                            });
+                        ids.extend(here.map(|m| m.id));
+                        let page: Vec<i64> = found.messages.iter().map(|m| m.id).collect();
+                        from = ask.next_page(from, &page, found.next_from_message_id);
+                        more = from != 0;
+                        if !more || (mine.is_some() && ask.pick(&ids).is_some()) {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(TgEvent::Error(e.message));
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            // Those found before a page failed are still somewhere to go.
+            let found = ask.pick(&ids).is_some();
             let _ = tx.send(TgEvent::Mentions {
                 chat_id,
                 topic,
                 ask,
-                ids,
+                ids: (!failed || found).then_some(ids),
+                cut: mine.is_some() && more && !failed && !found,
             });
         });
     }
