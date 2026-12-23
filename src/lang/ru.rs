@@ -160,6 +160,24 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Left" => "Вы вышли",
         "That message isn't in this topic" => "Этого сообщения нет в этой теме",
         "Message not sent: " => "Сообщение не отправлено: ",
+        "Telegram didn't take the quote ({why}): Enter on the message sends it again without it" => {
+            "Telegram не принял цитату ({why}): Enter на сообщении отправит его снова без неё"
+        }
+        "The message you're quoting changed: replying without a quote" => {
+            "Цитируемое сообщение изменилось: ответ без цитаты"
+        }
+        "Secret chats take no quotes: replying without a quote" => {
+            "В секретных чатах нет цитат: ответ без цитаты"
+        }
+        "Telegram has that part otherwise than shown: replying without a quote" => {
+            "У Telegram этот фрагмент не такой, как на экране: ответ без цитаты"
+        }
+        "Telegram takes no quotes of that: replying without a quote" => {
+            "Telegram не даёт это цитировать: ответ без цитаты"
+        }
+        "A quote takes at most {max} characters: replying without a quote" => {
+            "В цитате не больше {max} символов: ответ без цитаты"
+        }
         "The message was edited: v selects again" => "Сообщение изменено: v выделяет заново",
         "This number has no Telegram account. Sign up in the official app first." => {
             "С этим номером нет аккаунта Telegram. Сначала зарегистрируйтесь в официальном приложении."
@@ -248,6 +266,10 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Only the channel's admins post in it" => "В канал пишут только его администраторы",
         "Scheduled for {when}" => "Запланировано на {when}",
+        "Notifications of Saved Messages can't be changed" => {
+            "Уведомления Избранного нельзя изменить"
+        }
+        "Muted until {when}: {chat}" => "Уведомления выключены до {when}: {chat}",
         "Telegram schedules messages at most a year ahead" => {
             "Telegram планирует сообщения не больше чем на год вперёд"
         }
@@ -571,6 +593,10 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "This button's link isn't a web address" => "Ссылка этой кнопки — не веб-адрес",
         "Open link" => "Открыть ссылку",
         // chats.rs
+        "For 1 hour" => "На 1 час",
+        "For 8 hours" => "На 8 часов",
+        "For 2 days" => "На 2 дня",
+        "Forever" => "Навсегда",
         "typing" => "печатает",
         "several|typing" => "печатают",
         "recording a video" => "записывает видео",
@@ -1062,7 +1088,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Pin or unpin the chat (on all your devices)" => {
             "Закрепить / открепить чат (на всех устройствах)"
         }
-        "Mute or unmute the chat" => "Выключить / включить уведомления чата",
+        "Mute the chat (asks for how long), or unmute it" => {
+            "Выключить уведомления чата (спросит, на сколько) или включить их"
+        }
         "Archive the chat, or move it out of the archive" => "В архив или обратно из архива",
         "Mark the whole chat as read (asks first), and go to the next unread one" => {
             "Отметить весь чат прочитанным (сначала спросит) и перейти к следующему непрочитанному"
@@ -1106,8 +1134,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "В комментариях к посту во всплывающем окне: переход между постом над ними, который затем листают j/k, и комментариями"
         }
         "Show the file in the file manager" => "Показать файл в файловом менеджере",
-        "Show the text to select part of it and copy that" => {
-            "Выделить часть текста и скопировать её"
+        "Show the text to select part of it, to copy or reply quoting it" => {
+            "Выделить часть текста, чтобы скопировать её или ответить с цитатой"
         }
         "Reply" => "Ответить",
         "Forward to another chat (an album goes whole)" => {
@@ -1212,6 +1240,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Начать выделение с курсора или закончить; захватывает оба конца, как в vim"
         }
         "Copy what's selected and close" => "Скопировать выделенное и закрыть",
+        "Reply quoting what's selected, or with nothing selected, the message" => {
+            "Ответить, процитировав выделенное, а без выделения — на всё сообщение"
+        }
         "Stop selecting, then close" => "Закончить выделение, затем закрыть",
         "Move" => "Движение",
         "Previous / next tab: Recent, Favorites, your sets" => {
@@ -1551,6 +1582,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         " Self-destruct timer · " => " Таймер самоуничтожения · ",
         " `Enter` set · `Esc` cancel " => " `Enter` задать · `Esc` отмена ",
+        " Mute notifications " => " Выключить уведомления ",
+        " `Enter` mute · `Esc` cancel " => " `Enter` выключить · `Esc` отмена ",
         " Make the window bigger to compare the key." => " Увеличьте окно, чтобы сверить ключ.",
         "Make the window bigger to read all of this." => {
             "Увеличьте окно, чтобы прочитать всё целиком."
@@ -1609,6 +1642,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "no comments yet" => "комментариев пока нет",
         "File, uncompressed" => "Файл, без сжатия",
         "↩ Reply to " => "↩ Ответ: ",
+        "quote dropped · " => "цитата убрана · ",
         "✎ Edit message" => "✎ Изменение сообщения",
         " SEARCH " => " ПОИСК ",
         "  `Enter` done · `Esc` cancel " => "  `Enter` готово · `Esc` отмена ",
@@ -1714,16 +1748,19 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  `j/k` choose · `Enter` set the timer · `Esc` cancel" => {
             "  `j/k` выбор · `Enter` задать таймер · `Esc` отмена"
         }
+        "  `j/k` choose · `Enter` mute for that long · `Esc` cancel" => {
+            "  `j/k` выбор · `Enter` выключить уведомления на это время · `Esc` отмена"
+        }
         "  `j/k` move · `Enter` write to them · `g/G` first/last · `Esc` close" => {
             "  `j/k` перемещение · `Enter` написать · `g/G` первый/последний · `Esc` закрыть"
         }
         "  `Esc` close" => "  `Esc` закрыть",
         " VISUAL " => " ВЫДЕЛЕНИЕ ",
-        "  `y` copy · `h/j/k/l` `w/b/e` `0/$` `g/G` move the end · `v` or `Esc` stop selecting" => {
-            "  `y` скопировать · `h/j/k/l` `w/b/e` `0/$` `g/G` конец выделения · `v` или `Esc` стоп"
+        "  `y` copy · `r` reply quoting it · `h/j/k/l` `w/b/e` `0/$` `g/G` move the end · `v` or `Esc` stop selecting" => {
+            "  `y` скопировать · `r` ответить с цитатой · `h/j/k/l` `w/b/e` `0/$` `g/G` конец выделения · `v` или `Esc` стоп"
         }
-        "  `v` start selecting · `h/j/k/l` move · `w/b/e` by word · `0/$` line start/end · `g/G` start/end · `Ctrl-d/u` half page · `Esc` close" => {
-            "  `v` выделять · `h/j/k/l` перемещение · `w/b/e` по словам · `0/$` начало/конец строки · `g/G` начало/конец · `Ctrl-d/u` полстраницы · `Esc` закрыть"
+        "  `v` start selecting · `r` reply · `h/j/k/l` move · `w/b/e` by word · `0/$` line start/end · `g/G` start/end · `Ctrl-d/u` half page · `Esc` close" => {
+            "  `v` выделять · `r` ответить · `h/j/k/l` перемещение · `w/b/e` по словам · `0/$` начало/конец строки · `g/G` начало/конец · `Ctrl-d/u` полстраницы · `Esc` закрыть"
         }
         "  `h/l` older/newer photo · `j/k` zoom in/out · `o` open in its app · `y` copy · `Enter` or `Esc` close" => {
             "  `h/l` старее/новее фото · `j/k` крупнее/мельче · `o` открыть в приложении · `y` скопировать · `Enter` или `Esc` закрыть"
@@ -1826,8 +1863,12 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  Opening the web app… (Esc stops)" => "  Мини-приложение открывается… (Esc — стоп)",
         "thing|Unknown" => "Неизвестно",
         // ui/select.rs
-        " `y` copy · `Esc` cancel " => " `y` скопировать · `Esc` отмена ",
-        " `v` select · `Esc` close " => " `v` выделить · `Esc` закрыть ",
+        " `y` copy · `r` quote · `Esc` cancel " => {
+            " `y` скопировать · `r` цитировать · `Esc` отмена "
+        }
+        " `v` select · `r` reply · `Esc` close " => {
+            " `v` выделить · `r` ответить · `Esc` закрыть "
+        }
         " Select text " => " Выделение текста ",
         // ui/stickers.rs
         " Stickers " => " Стикеры ",

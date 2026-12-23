@@ -85,7 +85,10 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 "p",
                 lang::key("Pin or unpin the chat (on all your devices)"),
             ),
-            ("m", lang::key("Mute or unmute the chat")),
+            (
+                "m",
+                lang::key("Mute the chat (asks for how long), or unmute it"),
+            ),
             (
                 "a",
                 lang::key("Archive the chat, or move it out of the archive"),
@@ -165,7 +168,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "v",
-                lang::key("Show the text to select part of it and copy that"),
+                lang::key("Show the text to select part of it, to copy or reply quoting it"),
             ),
             ("r", lang::key("Reply")),
             (
@@ -360,6 +363,10 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 ),
             ),
             ("y", lang::key("Copy what's selected and close")),
+            (
+                "r",
+                lang::key("Reply quoting what's selected, or with nothing selected, the message"),
+            ),
             ("Esc", lang::key("Stop selecting, then close")),
         ],
     ),
