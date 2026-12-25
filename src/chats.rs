@@ -13,8 +13,8 @@ use tdlib_rs::enums::{
     NotificationSettingsScope, UserStatus,
 };
 use tdlib_rs::types::{
-    self, AccentColor, ChatFolderInfo, ChatNotificationSettings, ChatPermissions, ChatPhotoInfo,
-    ChatPosition, DraftMessage, FormattedText, Message,
+    self, AccentColor, Audio, ChatFolderInfo, ChatNotificationSettings, ChatPermissions,
+    ChatPhotoInfo, ChatPosition, DraftMessage, FormattedText, Message,
 };
 
 use crate::draft::Draft;
@@ -1366,12 +1366,20 @@ fn preview(message: &Message) -> String {
 
 /// One line of a message for a list, without who sent it.
 pub fn snippet(message: &Message) -> String {
-    let text = match Service::of(&message.content) {
-        Some(service) => format!("[{}]", service.label(Sender::from(&message.sender_id))),
-        None => text::clean(&content_text(&message.content, message.is_outgoing)),
-    };
     // Only the start fits in a list row, and it's drawn every frame.
-    text::first_chars(&text, PREVIEW_CHARS).replace(['\n', '\t'], " ")
+    let sender = Sender::from(&message.sender_id);
+    let line = whole_line(&message.content, sender, message.is_outgoing);
+    text::first_chars(&line, PREVIEW_CHARS).to_string()
+}
+
+/// [`snippet`] of `content`, sent by `sender` (`outgoing` if that's you),
+/// with all of it, however long.
+pub fn whole_line(content: &MessageContent, sender: Sender, outgoing: bool) -> String {
+    let text = match Service::of(content) {
+        Some(service) => format!("[{}]", service.label(sender)),
+        None => text::clean(&content_text(content, outgoing)),
+    };
+    text.replace(['\n', '\t'], " ")
 }
 
 /// Plain-text rendering of a message body, `outgoing` if you sent it; media
@@ -1408,7 +1416,10 @@ fn labeled_text(
             &format!("{}: {}", lang::t("File"), m.document.file_name),
             &words,
         ),
-        MessageContent::MessageAudio(_) => labeled(lang::t("Audio"), &words),
+        MessageContent::MessageAudio(m) => match song_name(&m.audio) {
+            name if name.is_empty() => labeled(lang::t("Audio"), &words),
+            name => labeled(&format!("{}: {name}", lang::t("Audio")), &words),
+        },
         MessageContent::MessageVoiceNote(_) => labeled(lang::t("Voice message"), &words),
         MessageContent::MessageVideoNote(_) => {
             format!("[{}]", lang::t("Video message"))
@@ -1472,6 +1483,32 @@ fn labeled_text(
         // Newer than TDLib: Telegram's own apps may show it.
         MessageContent::MessageUnsupported => format!("[{}]", lang::t("Unsupported message")),
         _ => format!("[{}]", lang::t("Message")),
+    }
+}
+
+/// A song's name as Telegram's apps show it, "Performer – Title", or
+/// whichever of the two it has, else its file's name. Empty with none.
+pub fn song_name(audio: &Audio) -> String {
+    match (audio.performer.as_str(), audio.title.as_str()) {
+        ("", "") => audio.file_name.clone(),
+        ("", name) | (name, "") => name.into(),
+        (performer, title) => format!("{performer} – {title}"),
+    }
+}
+
+/// How much of `line`, `content` as [`content_text`] has it, is tuigram's
+/// own words before the sender's: `[Photo] `, `[File: ` or `[Audio: ` before
+/// a name, or all it says of an event.
+pub fn label_len(content: &MessageContent, line: &str) -> usize {
+    match content {
+        MessageContent::MessageText(_) | MessageContent::MessageAnimatedEmoji(_) => 0,
+        MessageContent::MessageDocument(_) => format!("[{}: ", lang::t("File")).len(),
+        MessageContent::MessageAudio(m) if !song_name(&m.audio).is_empty() => {
+            format!("[{}: ", lang::t("Audio")).len()
+        }
+        // An event is told in tuigram's words, brackets in a title or not.
+        _ if Service::of(content).is_some() => line.len(),
+        _ => line.find("] ").map_or(line.len(), |end| end + 2),
     }
 }
 

@@ -29,12 +29,13 @@ use crate::clipboard::{Clipboard, ClipboardEvent, Copied, Decoded, Paste, Pasted
 use crate::complete::{self, Commands, Completion, Kind, Suggestion};
 use crate::config::{self, ApiKeys};
 use crate::draft::{self, Draft};
+use crate::global_search::{GlobalSearch, Hit};
 use crate::images::{self, ImageEvent, Images};
 use crate::info::ChatInfo;
 use crate::lang;
 use crate::messages::{
-    Editable, Editing, Link, MediaFile, Msg, OpenChat, Replied, ScrollAnchor, SendState, Sender,
-    https_url, link_host, one_line, web_url,
+    Editable, Editing, Landed, Light, Link, MediaFile, Msg, OpenChat, Replied, ScrollAnchor,
+    SendState, Sender, https_url, link_host, one_line, web_url,
 };
 use crate::motion::{self, Motion};
 use crate::notify::{self, Note, Notifications, Notifier};
@@ -80,6 +81,9 @@ const MEDIA_ROWS_MAX: usize = 500;
 const MIN_LOADED: usize = 30;
 /// Start loading the next page when the cursor gets this close to the end.
 const LOAD_AHEAD: usize = 10;
+/// Messages wanted on both sides of the one landed on, or a row each for
+/// half of a taller pane, so there's enough to put it in the middle.
+const LANDING_ROOM: usize = 20;
 /// Rows moved by Ctrl-d / Ctrl-u.
 const HALF_PAGE: isize = 10;
 /// Lines a wheel tick scrolls the message history by.
@@ -166,6 +170,7 @@ enum Layer {
     Select,
     Menu,
     Picker,
+    GlobalSearch,
     Resize,
     Prompt,
     Stickers,
@@ -639,6 +644,13 @@ fn file_target(chat_id: i64, id: i64, msg: &crate::messages::Msg, file: MediaFil
     }
 }
 
+/// Text pasted into a search, on its one line. Many terminals send a line
+/// break as `\r`, which [`text::clean`] would drop.
+fn pasted_line(pasted: &str) -> String {
+    let lines = pasted.replace("\r\n", "\n").replace('\r', "\n");
+    text::clean(&lines).replace(['\n', '\t'], " ")
+}
+
 /// Whether a file opens in a viewer or player, never as a program; see
 /// [`SAFE_TO_OPEN`].
 fn safe_to_open(path: &str) -> bool {
@@ -859,6 +871,9 @@ pub struct Jump {
     pub chat_id: i64,
     pub topic: Option<i32>,
     pub message_id: Option<i64>,
+    /// The chat was still opening ([`App::opening`]): `None` is its first
+    /// unread message then, not the newest, which would read them all.
+    pub opening: bool,
 }
 
 /// Where Ctrl-o goes back to and Ctrl-i forward to again, as vim's jump
@@ -1264,6 +1279,14 @@ pub struct App {
     pub text_select: Option<TextSelect>,
     /// `f` to forward a message, or `s` to find a chat to open.
     pub picker: Option<ChatPicker>,
+    /// `S`: every chat's messages searched at once.
+    pub global_search: Option<GlobalSearch>,
+    /// The last page `S` asked for, counted across searches and popups,
+    /// so an answer to an older one is dropped.
+    global_asked: u32,
+    /// The last page of history asked for, counted across chats and visits:
+    /// an answer to an older request holds what was there then.
+    history_asked: u32,
     /// A chat being looked up to open. Opening another chat meanwhile
     /// drops the answer.
     pub finding: Option<Finding>,
@@ -1478,6 +1501,9 @@ impl App {
             asking_read: None,
             text_select: None,
             picker: None,
+            global_search: None,
+            global_asked: 0,
+            history_asked: 0,
             finding: None,
             opening_web_app: None,
             web_app: None,
@@ -1671,6 +1697,7 @@ impl App {
             {
                 self.tg.find_chats(query);
             }
+            self.search_everywhere(Instant::now());
             if let Some(chat_id) = self.focused().map(|o| o.chat_id)
                 && let Some(query) = self
                     .completion
@@ -1746,11 +1773,8 @@ impl App {
             self.ask_replied();
 
             let deadline = self.quit_deadline;
-            // Wakes up to take the toast down, to go offline when idle, to
-            // send notifications that had to wait, to search Telegram once
-            // typing in the `s` picker pauses, to count down messages that
-            // self-destruct, to follow a voice message playing, and to move
-            // what's animated on.
+            // What changes with time alone needs a wake-up of its own: each of
+            // these says when it's due next.
             let countdown = self
                 .open
                 .as_ref()
@@ -1762,8 +1786,7 @@ impl App {
                 .recording
                 .as_ref()
                 .map(|_| Instant::now() + Duration::from_millis(500));
-            let open = self.open.as_ref().map(|o| o.chat_id);
-            let moving = self.motion.next_frame(Instant::now(), open);
+            let moving = self.next_frame(Instant::now());
             let sliding = self
                 .toast
                 .as_ref()
@@ -1786,6 +1809,9 @@ impl App {
                 self.online.then_some(self.last_input + IDLE_AFTER),
                 self.notifier.next_at(),
                 self.picker.as_ref().and_then(ChatPicker::search_at),
+                self.global_search
+                    .as_ref()
+                    .and_then(GlobalSearch::search_at),
                 self.completion.as_ref().and_then(Completion::search_at),
                 self.tmux_check_at,
                 // The status bar stops saying a web app is opening.
@@ -1948,10 +1974,16 @@ impl App {
             }
             Event::Paste(text) if self.picker.is_some() => {
                 self.status = None;
-                // A pasted link or name goes into the search, on one line.
-                let text = text::clean(&text).replace(['\n', '\t'], " ");
+                let text = pasted_line(&text);
                 if let Some(picker) = self.picker.as_mut() {
                     picker.edit_query(|q| q.push_str(text.trim()), Instant::now());
+                }
+            }
+            Event::Paste(text) if self.layer() == Layer::GlobalSearch => {
+                self.status = None;
+                let text = pasted_line(&text);
+                if let Some(search) = self.global_search.as_mut() {
+                    search.edit_query(|q| q.push_str(text.trim()), Instant::now());
                 }
             }
             Event::Paste(text) if self.prompt.is_some() => {
@@ -1962,7 +1994,7 @@ impl App {
                 self.on_prompt_edit();
             }
             Event::Paste(text) if self.searching_settings() => {
-                let text = text::clean(&text).replace(['\n', '\t'], " ");
+                let text = pasted_line(&text);
                 if let Some(menu) = self.settings_menu.as_mut() {
                     menu.search_for(&text);
                 }
@@ -2031,14 +2063,38 @@ impl App {
                 chat_id,
                 topic,
                 page,
+                asked,
                 messages,
-            } => self.on_history((chat_id, topic), page, messages),
+            } => {
+                if self.showing(chat_id).is_some_and(|o| o.asked == asked) {
+                    self.on_history((chat_id, topic), page, messages);
+                }
+            }
             TgEvent::Found {
                 chat_id,
                 topic,
                 query,
                 found,
             } => self.on_found((chat_id, topic), &query, found),
+            TgEvent::FoundEverywhere {
+                request,
+                query,
+                page,
+            } => {
+                let Some(search) = self.global_search.as_mut() else {
+                    return;
+                };
+                let words = search.words();
+                let page = page.map(|(messages, next)| {
+                    let hits = messages.iter().map(|m| Hit::of(m, words)).collect();
+                    (hits, next)
+                });
+                if search.add_page(request, &query, page)
+                    && let Some(why) = &search.error
+                {
+                    self.status = Some(why.clone());
+                }
+            }
             TgEvent::CommentThread {
                 chat_id,
                 message_id,
@@ -2525,30 +2581,100 @@ impl App {
         if !self.pane(pane).is_some_and(wants) {
             return;
         }
+        let read = self.pane(pane).and_then(|o| self.read_with_unread_after(o));
         let Some(open) = pane_of(&mut self.open, &mut self.comments, pane) else {
             return;
         };
         open.loading = None;
+        let other_side = std::mem::take(&mut open.other_side);
         let Some(messages) = messages else {
+            self.load_first_page_after(pane, page);
+            // The other side may have been waiting for this one.
+            let short = |o: &OpenChat| o.messages.len() < MIN_LOADED;
+            // At the newest, those not loaded on the way there would be read.
+            if let Some(open) = self.pane_mut(pane)
+                && open.unread_is_older()
+            {
+                if open.selected.is_none() {
+                    open.go_to_unread();
+                } else if (other_side || matches!(page, Page::Older(_)))
+                    && open.oldest_id().is_some_and(|o| open.selected > Some(o))
+                {
+                    // You moved off where it waited, and it goes no further:
+                    // after a newer page refused, the older ones still load.
+                    open.unread_after = None;
+                }
+            }
+            match page {
+                _ if other_side => return,
+                Page::Older(_) => {
+                    let newer = |o: &OpenChat| o.unread_is_newer() || short(o);
+                    if self.pane(pane).is_some_and(newer) {
+                        self.load_newer_messages(pane);
+                    }
+                    self.load_round_landed(pane, false, true);
+                }
+                Page::Newer(_) => {
+                    let older = |o: &OpenChat| o.unread_is_older() || short(o);
+                    if self.pane(pane).is_some_and(older) {
+                        self.load_older_messages(pane);
+                    }
+                    self.load_round_landed(pane, true, false);
+                }
+                _ => return,
+            }
+            if let Some(open) = self.pane_mut(pane) {
+                open.other_side = open.loading.is_some();
+            }
             return;
         };
-        // A topic or the comments hold only their own: `gd` to another's
-        // message would land near it instead, so the view stays.
+        // It may leave out some that came unread while nothing was loaded,
+        // as after a jump that failed: nobody saw them.
+        if let Some(read) = read
+            && page == Page::Latest
+            && !open.to_newest
+            && open.messages.is_empty()
+            && open.unread_after.is_none()
+            && messages
+                .iter()
+                .map(|m| m.id)
+                .min()
+                .is_some_and(|id| id > read)
+        {
+            open.open_at_unread(read);
+            let page = open.first_page();
+            self.load(pane, page);
+            return;
+        }
         if let Page::Around(target) = page
-            && place.1.is_some()
             && open.unread_after.is_none()
             && !messages.iter().any(|m| m.id == target)
         {
-            self.status = Some(match pane {
-                Pane::Chat => lang::t("That message isn't in this topic").into(),
-                Pane::Comments => lang::t("That message isn't among these comments").into(),
-            });
-            return;
+            // Where you read to.
+            let opening = read.filter(|read| target == *read.max(&1));
+            if let Some(read) = opening.filter(|_| open.messages.is_empty()) {
+                // The page the chat opens with anyway.
+                open.open_at_unread(read);
+            } else if place.1.is_some() || messages.is_empty() {
+                // Others' messages aren't in a topic or the comments, so the
+                // view stays. Id 1 is no message: nobody jumped there.
+                if place.1.is_some() && target != 1 {
+                    self.status = Some(match pane {
+                        Pane::Chat => lang::t("That message isn't in this topic").into(),
+                        Pane::Comments => lang::t("That message isn't among these comments").into(),
+                    });
+                }
+                self.load_first_page_after(pane, page);
+                return;
+            }
         }
         open.add_page(
             page,
             messages.into_iter().map(|m| (m.id, m.into())).collect(),
         );
+        // `G` got its page, if not an empty one, asked for again: one asked
+        // for later, once these are deleted, is to leave nothing out.
+        open.to_newest &= open.messages.is_empty();
         // TDLib names no thread's newest comment: a newest page takes it.
         let newest = match place.1 {
             Some(Topic::Forum(topic)) => self
@@ -2560,9 +2686,109 @@ impl App {
             None => self.chats.last_message(open.chat_id),
         };
         open.reached(newest);
+        let missed = open.missed_some(page);
         open.go_to_unread();
-        if open.messages.len() < MIN_LOADED {
+        let unread_is_newer = open.unread_is_newer();
+        // Following the newest, nothing else asks for the rest up to it. Not
+        // after an older page that made up for a refused newer one.
+        let following = open.selected.is_none()
+            && match page {
+                Page::Newer(_) => true,
+                Page::Older(_) => !other_side,
+                _ => false,
+            };
+        if missed && open.messages.is_empty() {
+            // Nobody saw what came meanwhile, and the next page may leave
+            // some of it out.
+            if let Some(read) = read.filter(|_| !open.to_newest) {
+                open.open_at_unread(read);
+            }
+            let page = open.first_page();
+            self.load(pane, page);
+        } else if open.messages.is_empty() && matches!(page, Page::Around(_)) {
+            // Nothing is where the chat was to open: all of it may be gone.
+            self.load(pane, Page::Latest);
+        } else if missed || following || unread_is_newer {
+            self.load_newer_messages(pane);
+        }
+        if self
+            .pane(pane)
+            .is_some_and(|o| o.messages.len() < MIN_LOADED || o.unread_is_older())
+        {
             self.load_older_messages(pane);
+            // With none older left, as in a chat never read.
+            self.load_newer_messages(pane);
+        }
+        self.load_round_landed(pane, true, true);
+    }
+
+    /// `failed`, the page asked for, didn't come, or without the message
+    /// jumped to. With messages loaded the view stays on them, unless it's
+    /// a topic described since ([`App::topic_known`]). In a chat or topic
+    /// just opened there are none, so it opens as if there had been no
+    /// jump: at its first unread message ([`App::read_with_unread_after`]),
+    /// so none is read unseen.
+    fn load_first_page_after(&mut self, pane: Pane, failed: Page) {
+        let read = self.pane(pane).and_then(|o| self.read_with_unread_after(o));
+        let Some(open) = self.pane_mut(pane) else {
+            return;
+        };
+        if !matches!(failed, Page::Around(_)) {
+            return;
+        }
+        if !open.messages.is_empty() {
+            // A topic described while the jump was on its way opens now.
+            if pane == Pane::Chat {
+                self.topic_known();
+            }
+            let Some(open) = self.pane_mut(pane).filter(|o| o.loading.is_none()) else {
+                return;
+            };
+            // A page loading later isn't `gu`'s, and moves no cursor.
+            open.unread_after = None;
+            // The jump may have taken the place of a page of more.
+            if open.selected.is_none() {
+                self.load_newer_messages(pane);
+            }
+            self.load_more_if_few(pane);
+            return;
+        }
+        if let Some(read) = read {
+            open.open_at_unread(read);
+        }
+        // Refused already: asking again would go on without end.
+        let page = open.first_page();
+        if page != failed {
+            self.load(pane, page);
+        }
+    }
+
+    /// `message` came while `pane` doesn't show the newest messages: it
+    /// loads with the rest.
+    fn miss(&mut self, pane: Pane, message: tdlib_rs::types::Message) {
+        let Some(open) = self.pane_mut(pane) else {
+            return;
+        };
+        open.miss(message);
+        // Whichever side was refused, there's something new to ask for.
+        open.other_side = false;
+        self.load_missed(pane);
+    }
+
+    /// Asks for the messages up to the newest where nothing else would: the
+    /// cursor follows the newest, or the first page was refused.
+    fn load_missed(&mut self, pane: Pane) {
+        let Some(open) = self.pane_mut(pane) else {
+            return;
+        };
+        if open.at_newest || open.loading.is_some() {
+            return;
+        }
+        if open.messages.is_empty() {
+            let page = open.first_page();
+            self.load(pane, page);
+        } else if open.selected.is_none() || open.unread_is_newer() {
+            self.load_newer_messages(pane);
         }
     }
 
@@ -2713,6 +2939,9 @@ impl App {
             Update::ChatReadInbox(u) => {
                 let before = self.chats.read_inbox(u.chat_id);
                 self.chats.set_unread(u.chat_id, u.unread_count);
+                for open in self.shown_of(u.chat_id) {
+                    open.came.clear();
+                }
                 self.chats
                     .set_read_inbox(u.chat_id, u.last_read_inbox_message_id);
                 if let Some(forum) = self.forum.as_mut().filter(|f| f.chat_id == u.chat_id) {
@@ -2855,10 +3084,9 @@ impl App {
                     c.takes(u.message.chat_id, crate::comments::thread_of(&u.message))
                 }) =>
             {
-                if let Some(comments) = self.comments.as_mut()
-                    && comments.open.at_newest
-                {
-                    comments.open.insert(u.message);
+                match self.comments.as_mut() {
+                    Some(comments) if comments.open.at_newest => comments.open.insert(u.message),
+                    _ => self.miss(Pane::Comments, u.message),
                 }
             }
             Update::NewMessage(u) => {
@@ -2881,23 +3109,31 @@ impl App {
                 // Nobody sees a message come in while they're away or a
                 // popup is over the chat.
                 let seen = self.present() && !self.popup_open();
+                let Some(open) = self.open.as_mut().filter(|o| {
+                    o.chat_id == u.message.chat_id && (o.topic.is_none() || o.topic == topic)
+                }) else {
+                    return;
+                };
+                if !u.message.is_outgoing {
+                    open.uncounted(u.message.id);
+                }
                 // While older messages are shown, new ones load with the rest.
-                if let Some(open) = self.open.as_mut().filter(|o| {
-                    o.chat_id == u.message.chat_id
-                        && o.at_newest
-                        && (o.topic.is_none() || o.topic == topic)
-                }) {
+                if !open.at_newest {
+                    self.miss(Pane::Chat, u.message);
+                } else {
                     let (id, theirs) = (u.message.id, !u.message.is_outgoing);
                     open.insert(u.message);
                     // Someone else's glows as it comes in, if it's in sight:
                     // seen, and the view following the newest messages.
                     let in_sight = seen && open.selected.is_none();
-                    // A theme whose bubbles are the background has none to
-                    // glow, so nothing wakes the run loop for it.
-                    let bubbles = self.colors.other_bubble != self.colors.bg;
-                    let glows = theirs && in_sight && bubbles && self.settings.animations;
-                    if glows && open.messages.contains_key(&id) {
-                        self.motion.arrived(open.chat_id, id, Instant::now());
+                    let draws_photos = self.images.draws_photos();
+                    if theirs
+                        && in_sight
+                        && self.settings.animations
+                        && (open.messages.get(&id))
+                            .is_some_and(|m| m.glows(&self.colors, draws_photos))
+                    {
+                        self.motion.glow(open.chat_id, id, Instant::now());
                     }
                 }
             }
@@ -2936,9 +3172,7 @@ impl App {
                         self.scheduled_touched(u.message.chat_id, &ids);
                     }
                 }
-                for open in self.shown_of(u.message.chat_id) {
-                    open.replace(u.old_message_id, u.message.clone());
-                }
+                self.replace_shown(u.old_message_id, u.message);
             }
             Update::MessageSendFailed(u) => {
                 // Not an album, whose quote TDLib keeps, nor a scheduled one,
@@ -2960,9 +3194,7 @@ impl App {
                     self.scheduled_changed(u.message.chat_id);
                 }
                 self.renumber(u.message.chat_id, u.old_message_id, u.message.id);
-                for open in self.shown_of(u.message.chat_id) {
-                    open.replace(u.old_message_id, u.message.clone());
-                }
+                self.replace_shown(u.old_message_id, u.message);
             }
             Update::File(u) => {
                 for open in self.shown() {
@@ -2977,6 +3209,9 @@ impl App {
                 }
                 if unquoted {
                     self.status = Some(quote_dropped());
+                }
+                if let Some(search) = self.global_search.as_mut() {
+                    search.edited(u.chat_id, u.message_id, &u.new_content);
                 }
                 if let Some(open) = self.showing(u.chat_id) {
                     // Edited to another photo, or to no photo at all.
@@ -3048,6 +3283,9 @@ impl App {
                 // A scheduled one was sent (it comes back as a new message)
                 // or cancelled.
                 self.scheduled_touched(u.chat_id, &u.message_ids);
+                if let Some(search) = self.global_search.as_mut() {
+                    search.deleted(u.chat_id, &u.message_ids);
+                }
                 if u.message_ids
                     .iter()
                     .any(|&id| self.player.is_on(u.chat_id, id))
@@ -3109,8 +3347,16 @@ impl App {
                 if self.comments.as_ref().is_some_and(|c| gone(&c.post)) {
                     self.post_gone();
                 }
-                for open in self.shown_of(u.chat_id) {
+                for pane in [Pane::Chat, Pane::Comments] {
+                    let Some(open) = self.pane_mut(pane).filter(|o| o.chat_id == u.chat_id) else {
+                        continue;
+                    };
+                    let on_one = open.selected.is_some();
+                    let had = !open.messages.is_empty();
                     open.remove(&u.message_ids);
+                    if had && open.messages.is_empty() {
+                        self.emptied(pane, on_one);
+                    }
                 }
                 // A popup about one of them would act on a message that's gone.
                 self.button_menu
@@ -3271,6 +3517,7 @@ impl App {
             Layer::Select => self.on_select_key(key, ctrl),
             Layer::Menu => self.on_menu_key(key),
             Layer::Picker => self.on_picker_key(key, ctrl),
+            Layer::GlobalSearch => self.on_global_search_key(key, ctrl),
             Layer::Resize => self.on_resize_key(key, ctrl),
             Layer::Prompt => self.on_prompt_key(key, ctrl),
             Layer::Stickers => self.on_sticker_key(key, ctrl),
@@ -3492,6 +3739,7 @@ impl App {
             (self.text_select.is_some(), Layer::Select),
             (self.menu.is_some(), Layer::Menu),
             (self.picker.is_some(), Layer::Picker),
+            (self.global_search.is_some(), Layer::GlobalSearch),
             (self.resizing.is_some(), Layer::Resize),
             (self.prompt.is_some(), Layer::Prompt),
             (input && self.stickers.is_some(), Layer::Stickers),
@@ -3523,7 +3771,7 @@ impl App {
             // What comes up over the composer isn't answered by a word being
             // written as it does.
             _ if self.focus.is_insert() => (true, true),
-            Layer::Prompt | Layer::Picker => (true, true),
+            Layer::Prompt | Layer::Picker | Layer::GlobalSearch => (true, true),
             Layer::Settings if self.searching_settings() => (true, true),
             Layer::React if searching_reactions => (true, true),
             _ => (false, false),
@@ -3652,13 +3900,11 @@ impl App {
         if self.focus != pane.reading() {
             return;
         }
-        let Some(open) = self.pane_mut(pane) else {
+        // Where you went, whatever is still loading.
+        self.jump_to_message(pane, id);
+        let Some(open) = self.pane(pane).filter(|_| again) else {
             return;
         };
-        open.selected = Some(id);
-        if !again {
-            return;
-        }
         let note = open.messages.get(&id).is_some_and(|m| m.video.is_some());
         match pane {
             Pane::Chat if note => self.toggle_inline_video(),
@@ -3785,6 +4031,7 @@ impl App {
             (Focus::Chats, KeyCode::Tab) => self.switch_list(1),
             (Focus::Chats, KeyCode::BackTab) => self.switch_list(-1),
             (_, KeyCode::Char('s')) => self.picker = Some(ChatPicker::new(Purpose::Open)),
+            (_, KeyCode::Char('S')) => self.global_search = Some(GlobalSearch::new()),
             (Focus::Chats, KeyCode::Char('/')) => self.open_prompt(PromptKind::Chats),
             (Focus::Messages, KeyCode::Char('/')) => self.open_prompt(PromptKind::Messages),
             (Focus::Messages, KeyCode::Char('n')) => self.next_match(1),
@@ -4345,7 +4592,7 @@ impl App {
             (KeyCode::Char('G'), false) => self.scroll_post(isize::MAX),
             (KeyCode::Char('i'), false) => self.start_writing(),
             // About a recording, the window or the app, not a comment.
-            (KeyCode::Char('q' | 'H' | '?' | ':' | 's' | 'I' | 'V'), false)
+            (KeyCode::Char('q' | 'H' | '?' | ':' | 's' | 'S' | 'I' | 'V'), false)
             | (KeyCode::Char('r'), true) => return false,
             _ => {}
         }
@@ -5048,6 +5295,9 @@ impl App {
                 if self.looking_at(open.chat_id)
                     && !self.busy()
                     && self.focus == Focus::Messages
+                    // Else the cursor only passes on its way to the first
+                    // unread message.
+                    && open.unread_after.is_none()
                     && !self.chats.is_secret(open.chat_id) =>
             {
                 open.read_by_seeing()
@@ -5076,7 +5326,7 @@ impl App {
             && self
                 .open
                 .as_ref()
-                .is_some_and(|o| o.at_newest && o.selected.is_none())
+                .is_some_and(|o| o.at_newest && o.selected.is_none() && !o.finding_unread())
     }
 
     /// The chat's messages are in front of the user, wherever the cursor
@@ -5980,7 +6230,12 @@ impl App {
         };
         if let Some(&id) = search.results.get(index) {
             search.current = Some(index);
-            self.jump_to_message(Pane::Chat, id);
+            // `from:` alone lights no word.
+            let light = match search.ask.words.clone() {
+                words if words.is_empty() => Light::Bubble(words),
+                words => Light::Match(words),
+            };
+            self.land(Pane::Chat, id, light);
         } else if !search.done {
             search.wanted = Some(index);
             if !search.loading {
@@ -6020,9 +6275,11 @@ impl App {
         open.unread_after = None;
         if open.messages.contains_key(&id) {
             open.selected = Some(id);
-            // A jump still loading elsewhere would move the cursor away.
+            // A jump still loading elsewhere would move the cursor away. It
+            // may have taken the place of a page of more.
             if matches!(open.loading, Some(Page::Around(_))) {
                 open.loading = None;
+                self.load_more_if_few(pane);
             }
             return;
         }
@@ -6039,18 +6296,20 @@ impl App {
         open.mentions_asked = None;
         open.unread_after = None;
         open.selected = None;
-        // A page around an older message on its way would take the view
-        // away again.
-        if open.at_newest && !matches!(open.loading, Some(Page::Around(_))) {
-            return;
+        let there = match open.loading {
+            // It would take the view away again.
+            Some(Page::Around(_)) => false,
+            Some(Page::Latest) => true,
+            _ => open.at_newest,
+        };
+        if !there {
+            open.unload();
         }
-        open.messages.clear();
-        open.scroll = None;
-        open.layout = None;
-        open.at_newest = true;
-        open.all_loaded = false;
-        open.loading = None;
-        self.load_older_messages(pane);
+        // Following it already, there's no page to wait for.
+        open.to_newest = !there || open.loading == Some(Page::Latest);
+        if !there {
+            self.load(pane, Page::Latest);
+        }
     }
 
     fn open_selected_chat(&mut self) {
@@ -6068,12 +6327,27 @@ impl App {
         self.enter_chat(chat_id);
     }
 
-    /// Where the cursor is: the open chat, and the message it's on.
+    /// Where the cursor is: the open chat, and the message it's on, unless
+    /// it only passes there on its way to the first unread one.
     fn here(&self) -> Option<Jump> {
         self.open.as_ref().map(|o| Jump {
             chat_id: o.chat_id,
             topic: o.topic,
-            message_id: o.selected,
+            message_id: o.selected.filter(|_| o.unread_after.is_none()),
+            opening: self.opening(),
+        })
+    }
+
+    /// Whether the open chat isn't at a message yet, on its way to its first
+    /// unread one (or stopped short of it by a refused page) or a jump's:
+    /// some may be unread that nobody saw. Not on its way to the newest, as
+    /// after `G`, or following it.
+    fn opening(&self) -> bool {
+        self.open.as_ref().is_none_or(|o| {
+            let to_newest = o.at_newest || o.loading == Some(Page::Latest);
+            let nowhere = o.messages.is_empty() && !to_newest;
+            o.unread_after.is_some()
+                || o.selected.is_none() && (nowhere || self.topic_undescribed())
         })
     }
 
@@ -6108,7 +6382,20 @@ impl App {
                     // the newest if there's none: what came in since you
                     // left isn't read unseen.
                     None if entered => {}
-                    None => self.jump_to_newest(Pane::Chat),
+                    None => {
+                        let open = self.open.as_ref().filter(|_| to.opening);
+                        match open.and_then(|o| self.read_before_unread(o)) {
+                            Some(read) => self.show_unread(read),
+                            None => {
+                                self.jump_to_newest(Pane::Chat);
+                                // Back, not on: what came since isn't read
+                                // where the page leaves it out.
+                                if let Some(open) = self.open.as_mut() {
+                                    open.to_newest = false;
+                                }
+                            }
+                        }
+                    }
                 }
             }
             None if back => self.status = Some(lang::t("Nothing to go back to").into()),
@@ -6285,11 +6572,12 @@ impl App {
         else {
             return;
         };
+        // As if just opened: were its page refused, what's loaded would be
+        // read on from, and those before it unseen.
+        open.unload();
         open.open_at_unread(read);
-        match open.first_page() {
-            Page::Latest => {}
-            page => self.load(Pane::Chat, page),
-        }
+        let page = open.first_page();
+        self.load(Pane::Chat, page);
     }
 
     /// Enter on a topic in the pane.
@@ -6351,6 +6639,7 @@ impl App {
         self.notice = None;
         self.settings_menu = None;
         self.picker = None;
+        self.global_search = None;
         self.mute_menu = None;
     }
 
@@ -6652,13 +6941,14 @@ impl App {
             || (key.code == KeyCode::Char('l') && !grid && !with_ctrl_or_alt(key))
         {
             let id = menu.current().map(|r| r.id);
+            let words = std::mem::take(&mut menu.ask.words);
             self.media_menu = None;
             if let Some(id) = id {
                 // Ctrl-o comes back.
                 if let Some(here) = self.here() {
                     self.jumps.leave(here);
                 }
-                self.jump_to_message(Pane::Chat, id);
+                self.land(Pane::Chat, id, Light::Bubble(words));
             }
             return;
         }
@@ -6726,7 +7016,7 @@ impl App {
                     if let Some(here) = self.here() {
                         self.jumps.leave(here);
                     }
-                    self.jump_to_message(Pane::Chat, id);
+                    self.land(Pane::Chat, id, Light::Bubble(String::new()));
                 }
             }
             // The list follows once TDLib says it's unpinned.
@@ -8008,6 +8298,129 @@ impl App {
         }
     }
 
+    /// `S` takes all keys while it's up: they type the search, and the
+    /// arrows (or Ctrl-n / Ctrl-p, Tab) move through what it found.
+    fn on_global_search_key(&mut self, key: KeyEvent, ctrl: bool) {
+        let Some(search) = self.global_search.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        match key.code {
+            // What's listed is still the last search's: this one goes first.
+            KeyCode::Enter if search.search_now(now) => {}
+            KeyCode::Enter => self.open_found(),
+            KeyCode::Esc => self.global_search = None,
+            KeyCode::Char('c') if ctrl => self.global_search = None,
+            KeyCode::Up | KeyCode::BackTab => search.move_by(-1),
+            KeyCode::Down | KeyCode::Tab => search.move_by(1),
+            KeyCode::Char('p') if ctrl => search.move_by(-1),
+            KeyCode::Char('n') if ctrl => search.move_by(1),
+            KeyCode::PageUp => search.move_by(-HALF_PAGE),
+            KeyCode::PageDown => search.move_by(HALF_PAGE),
+            KeyCode::Backspace => search.edit_query(
+                |q| {
+                    q.pop();
+                },
+                now,
+            ),
+            KeyCode::Char('u' | 'w') if ctrl => search.edit_query(String::clear, now),
+            KeyCode::Char(c) if !ctrl => search.edit_query(|q| q.push(c), now),
+            _ => {}
+        }
+    }
+
+    /// Asks TDLib for the page `S` wants now, if it wants one: the first
+    /// once typing pauses, more as the cursor nears the end.
+    fn search_everywhere(&mut self, now: Instant) {
+        let request = self.global_asked.wrapping_add(1);
+        if let Some(asked) = self
+            .global_search
+            .as_mut()
+            .and_then(|s| s.page_to_ask(request, now))
+        {
+            self.global_asked = request;
+            self.tg.search_everywhere(asked);
+        }
+    }
+
+    /// Enter in `S`: the chat of the message under the cursor opens at it,
+    /// in its topic in a forum. Ctrl-o comes back. With nothing listed the
+    /// search stays up.
+    fn open_found(&mut self) {
+        let Some(search) = self.global_search.as_ref() else {
+            return;
+        };
+        let Some(hit) = search.current().cloned() else {
+            return;
+        };
+        let words = search.words().to_owned();
+        self.global_search = None;
+        let there = self.open.as_ref().is_some_and(|o| {
+            o.chat_id == hit.chat_id && o.selected.is_some() && o.cursor_is_at(hit.message_id)
+        });
+        if !there && let Some(here) = self.here() {
+            self.jumps.leave(here);
+        }
+        self.enter_chat(hit.chat_id);
+        // Messages TDLib names no topic for are in General, as those from
+        // before the group had topics.
+        let topic = (self.forum.as_ref())
+            .filter(|f| f.chat_id == hit.chat_id)
+            .map(|f| hit.topic.unwrap_or(f.general()));
+        if let Some(topic) = topic {
+            self.enter_topic(topic);
+        }
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|o| o.place() == (hit.chat_id, topic))
+        {
+            self.land(Pane::Chat, hit.message_id, Light::Words(words));
+        }
+    }
+
+    /// When to draw again for what moves in the panes open.
+    pub fn next_frame(&mut self, now: Instant) -> Option<Instant> {
+        let comments = self.comments.as_ref().map(|c| &c.open);
+        let open: Vec<i64> = (self.open.iter().chain(comments))
+            .map(|o| o.chat_id)
+            .collect();
+        self.motion.next_frame(now, &open)
+    }
+
+    /// [`App::jump_to_message`], with the message in the middle of the pane
+    /// and `light` on it for a moment.
+    fn land(&mut self, pane: Pane, id: i64, light: Light) {
+        self.jump_to_message(pane, id);
+        if let Some(open) = self.pane_mut(pane) {
+            open.landed = Some(Landed::new(id, light));
+        }
+        self.load_round_landed(pane, true, true);
+    }
+
+    /// Loads history on whichever side of the message landed on has too
+    /// little to put it in the middle, one page at a time. The `older` or
+    /// `newer` side only if so: not one just refused.
+    fn load_round_landed(&mut self, pane: Pane, older: bool, newer: bool) {
+        let Some(open) = self.pane(pane) else {
+            return;
+        };
+        let Some(id) = (open.landed.as_ref().map(|l| l.id))
+            .filter(|id| open.selected == Some(*id) && open.messages.contains_key(id))
+        else {
+            return;
+        };
+        let before = open.messages.range(..id).count();
+        let after = open.messages.len() - before - 1;
+        let room = LANDING_ROOM.max(usize::from(self.mouse.history.height) / 2);
+        if older && before < room {
+            self.load_older_messages(pane);
+        }
+        if newer && after < room {
+            self.load_newer_messages(pane);
+        }
+    }
+
     /// Enter in the picker: forwards there, or opens it, looking it up
     /// first if it's a username, a link or a contact with no chat yet. Where
     /// nothing can be forwarded it says why, and the picker stays.
@@ -8309,12 +8722,76 @@ impl App {
                         chat_id: open.chat_id,
                         topic: open.topic,
                         message_id: Some(from),
+                        opening: false,
                     });
                 }
-                self.jump_to_message(pane, to);
+                self.land(pane, to, Light::Bubble(String::new()));
             }
             Err(why) => self.status = Some(why.into()),
         }
+    }
+
+    /// The last message read before the unread ones in `open`: where
+    /// "Unread messages" shows, or if there were none when it opened, or
+    /// TDLib hadn't said, where they start now. `None` with none unread.
+    fn read_before_unread(&self, open: &OpenChat) -> Option<i64> {
+        open.unread_line
+            .or_else(|| self.read_with_unread_after(open))
+    }
+
+    /// The last message read in `open` as TDLib has it now, with unread
+    /// ones after it: "Unread messages" may show before some read since.
+    fn read_with_unread_after(&self, open: &OpenChat) -> Option<i64> {
+        // TDLib counts none for a post's comments.
+        if open.thread.is_some() {
+            return None;
+        }
+        // Its count may be from before what was seen here just now.
+        if let Some(topic) = open.topic {
+            let topic = (self.forum.as_ref()).and_then(|f| f.get(topic));
+            return topic
+                .filter(|t| t.unread > 0)
+                .map(|t| t.read_inbox().max(open.seen));
+        }
+        let chat = self.chats.get(open.chat_id)?;
+        let read = self.chats.read_inbox(open.chat_id).max(open.seen);
+        // Nor does it have what just came yet. It counts none in Saved
+        // Messages, nor in a group you only look at: nothing's read there.
+        let counts = read > 0 && !self.chats.is_saved(open.chat_id);
+        let uncounted = counts && open.came.range(read + 1..).next().is_some();
+        (chat.unread > 0 || uncounted).then_some(read)
+    }
+
+    /// All that `pane` had loaded was deleted. With the cursor `on_one`, it
+    /// opens anew: following the newest instead, the next to come would be
+    /// read, and those before it unseen. Following already, it shows what
+    /// came before.
+    fn emptied(&mut self, pane: Pane, on_one: bool) {
+        let read = self.pane(pane).and_then(|o| self.read_with_unread_after(o));
+        let Some(open) = self.pane_mut(pane) else {
+            return;
+        };
+        if !on_one {
+            // An older page on its way has nothing left to join up with.
+            if !matches!(open.loading, Some(Page::Latest | Page::Around(_))) {
+                // `G`'s page was refused, or came already: this isn't it.
+                open.to_newest = false;
+                self.load(pane, Page::Latest);
+            }
+            return;
+        }
+        open.unload();
+        // The cursor had left the newest again since `G`.
+        open.to_newest = false;
+        // A jump on its way still lands.
+        if matches!(open.loading, Some(Page::Around(_))) {
+            return;
+        }
+        if let Some(read) = read {
+            open.open_at_unread(read);
+        }
+        let page = open.first_page();
+        self.load(pane, page);
     }
 
     /// `gu`: to the first unread message, where "Unread messages" shows,
@@ -8324,47 +8801,55 @@ impl App {
         let Some(open) = self.open.as_ref() else {
             return;
         };
-        let unread_now = match open.topic {
-            Some(topic) => self
-                .forum
-                .as_ref()
-                .and_then(|f| f.get(topic))
-                .filter(|t| t.unread > 0)
-                .map(|t| t.read_inbox()),
-            None => self
-                .chats
-                .get(open.chat_id)
-                .filter(|c| c.unread > 0)
-                .map(|_| self.chats.read_inbox(open.chat_id)),
-        };
-        let Some(read) = open.unread_line.or(unread_now) else {
+        let Some(read) = self.read_before_unread(open) else {
             self.status = Some(lang::t("No unread messages").into());
             return;
         };
-        // Just opened, and already on its way there.
-        if open.unread_after == Some(read) && matches!(open.loading, Some(Page::Around(_))) {
+        // Just opened, or `gu` again, and already on its way there.
+        let around = matches!(open.loading, Some(Page::Around(_)));
+        let further = open.loading.is_some() && (open.unread_is_newer() || open.unread_is_older());
+        if open.unread_after == Some(read) && (around || further) {
             return;
         }
         if let Some(here) = self.here() {
             self.jumps.leave(here);
         }
+        self.show_unread(read);
+    }
+
+    /// Puts the cursor on the first unread message after `read`, loading
+    /// the history around it if needed.
+    fn show_unread(&mut self, read: i64) {
         let Some(open) = self.open.as_mut() else {
             return;
         };
         open.unread_after = Some(read);
         if open.unread_loaded(read) {
-            // A jump still loading elsewhere would move the cursor away.
-            if matches!(open.loading, Some(Page::Around(_))) {
+            // A jump still loading elsewhere would move the cursor away. It
+            // may have taken the place of a page of more.
+            let called_off = matches!(open.loading, Some(Page::Around(_)));
+            if called_off {
                 open.loading = None;
             }
             open.go_to_unread();
+            if open.unread_is_newer() {
+                self.load_newer_messages(Pane::Chat);
+                return;
+            }
             open.unread_after = None;
+            // All of them were deleted since.
+            if open.newest_id().is_none_or(|id| id <= read) {
+                self.jump_to_newest(Pane::Chat);
+            }
+            if called_off {
+                self.load_more_if_few(Pane::Chat);
+            }
             return;
         }
         // The page replaces the loaded messages when it arrives, and the
-        // cursor goes to the first unread one in it. With nothing read yet,
-        // from the first message.
-        self.load(Pane::Chat, Page::Around(read.max(1)));
+        // cursor goes to the first unread one in it.
+        let page = open.first_page();
+        self.load(Pane::Chat, page);
     }
 
     /// `gm` (`key` is its `m`): to the oldest message that mentions you, or
@@ -8561,12 +9046,7 @@ impl App {
             }
             return;
         };
-        let undescribed = self.topic_undescribed();
-        // No message selected is the newest to go back to, which reads all
-        // before it: not where some may be unread and nobody was there yet.
-        let opening = self.open.as_ref().is_none_or(|o| {
-            o.selected.is_none() && (!o.at_newest || o.unread_after.is_some() || undescribed)
-        });
+        let opening = self.opening();
         // There already, it stays as it is: following new messages, if it was.
         let there = !opening && self.open.as_ref().is_some_and(|o| o.cursor_is_at(to));
         if !opening
@@ -8583,10 +9063,8 @@ impl App {
             (Mentions::Reactions, Some(msg)) => msg.unread_reactions = true,
             _ => {}
         }
-        match self.open.as_mut().filter(|_| there) {
-            // Nor does the search for the first unread message move it.
-            Some(open) => open.unread_after = None,
-            None => self.jump_to_message(Pane::Chat, to),
+        if !there {
+            self.jump_to_message(Pane::Chat, to);
         }
     }
 
@@ -9574,6 +10052,7 @@ impl App {
             || self.notice.is_some()
             || self.settings_menu.is_some()
             || self.picker.is_some()
+            || self.global_search.is_some()
             || self.menu.is_some()
             || self.delete_menu.is_some()
             || self.react_menu.is_some()
@@ -9836,6 +10315,33 @@ impl App {
     /// comments beside it, which are messages of the discussion group.
     fn shown_of(&mut self, chat_id: i64) -> impl Iterator<Item = &mut OpenChat> {
         self.shown().filter(move |o| o.chat_id == chat_id)
+    }
+
+    /// Your message `old_id` was sent, or failed, and is `message` now. The
+    /// pane it's in takes it even if it didn't know it was sending: TDLib's
+    /// pages leave those out in a forum's General topic, opened again.
+    fn replace_shown(&mut self, old_id: i64, message: tdlib_rs::types::Message) {
+        let chat_id = message.chat_id;
+        let thread = crate::comments::thread_of(&message);
+        let in_comments = (self.comments.as_ref()).is_some_and(|c| c.takes(chat_id, thread));
+        let forum = self.forum.as_ref().filter(|f| f.chat_id == chat_id);
+        let topic = forum.map(|f| f.topic_of(&message));
+        for open in self.shown_of(chat_id) {
+            let here = match open.thread {
+                Some(_) => in_comments,
+                None => !in_comments && (open.topic.is_none() || open.topic == topic),
+            };
+            // A scheduled one is in no history yet.
+            let known = open.replace(old_id, &message);
+            if !known && here && message.scheduling_state.is_none() {
+                open.put(message.clone());
+            }
+        }
+        for pane in [Pane::Chat, Pane::Comments] {
+            if self.pane(pane).is_some_and(|o| o.chat_id == chat_id) {
+                self.load_missed(pane);
+            }
+        }
     }
 
     /// What the replies shown answer, where it isn't loaded: asked of TDLib
@@ -10755,8 +11261,8 @@ impl App {
         }
     }
 
-    /// The page before the oldest message loaded in `pane`, or its newest
-    /// page with none loaded, as one that failed.
+    /// The page before the oldest message loaded in `pane`, or its first
+    /// page with none loaded: that one failed, or they were deleted.
     fn load_older_messages(&mut self, pane: Pane) {
         let Some(open) = self.pane_mut(pane) else {
             return;
@@ -10764,12 +11270,12 @@ impl App {
         if open.loading.is_some() || open.all_loaded {
             return;
         }
-        let page = open.oldest_id().map_or(Page::Latest, Page::Older);
+        let page = (open.oldest_id()).map_or_else(|| open.first_page(), Page::Older);
         self.load(pane, page);
     }
 
-    /// Only needed after jumping to an old message, or once too many came
-    /// in to take them all.
+    /// The page after the newest message loaded in `pane`, unless those
+    /// loaded reach the chat's newest.
     fn load_newer_messages(&mut self, pane: Pane) {
         let Some(open) = self.pane_mut(pane) else {
             return;
@@ -10783,26 +11289,48 @@ impl App {
         self.load(pane, Page::Newer(newest));
     }
 
+    /// With few messages loaded in `pane`, the page before them, or the one
+    /// after if nothing's before.
+    fn load_more_if_few(&mut self, pane: Pane) {
+        if (self.pane(pane)).is_some_and(|open| open.messages.len() < MIN_LOADED) {
+            self.load_older_messages(pane);
+            self.load_newer_messages(pane);
+        }
+    }
+
     /// Asks for `page` of what `pane` shows, which the answer is then kept
     /// for ([`App::on_history`]).
     fn load(&mut self, pane: Pane, page: Page) {
         let Some(open) = self.pane_mut(pane) else {
             return;
         };
+        // In place of a chat's first page, only what has arrived is loaded.
+        let first = open.loading == Some(Page::Latest) || open.messages.is_empty();
+        if matches!(page, Page::Around(_)) {
+            open.to_newest = false;
+            if first {
+                open.unload();
+            }
+        }
         open.loading = Some(page);
-        let (chat_id, topic) = open.destination();
-        self.tg.load_history(chat_id, topic, page, HISTORY_PAGE);
+        open.other_side = false;
+        let place = open.destination();
+        self.history_asked = self.history_asked.wrapping_add(1);
+        let asked = self.history_asked;
+        if let Some(open) = self.pane_mut(pane) {
+            open.asked = asked;
+        }
+        self.tg.load_history(place, page, asked, HISTORY_PAGE);
     }
 
     fn move_message_cursor(&mut self, pane: Pane, delta: isize) {
         let Some(open) = self.pane_mut(pane) else {
             return;
         };
-        // Moved by hand: no page loading later takes the cursor away.
-        open.unread_after = None;
+        open.moved_by_hand();
         // `G` goes to the real newest message, not the newest loaded one.
-        if delta == isize::MAX && (!open.at_newest || matches!(open.loading, Some(Page::Around(_))))
-        {
+        let elsewhere = !open.at_newest || matches!(open.loading, Some(Page::Around(_)));
+        if delta == isize::MAX && (elsewhere || open.finding_unread()) {
             self.jump_to_newest(pane);
             return;
         }
@@ -10825,8 +11353,7 @@ impl App {
         let Some(open) = self.pane_mut(pane) else {
             return;
         };
-        // Moved by hand: no page loading later takes the cursor away.
-        open.unread_after = None;
+        open.moved_by_hand();
         let Some((top, bottom)) = open.scroll_lines(lines) else {
             return;
         };
@@ -11909,7 +12436,7 @@ mod tests {
             "h goes to the chat, on the left"
         );
         // Wide enough for every hint.
-        let status = screen_of(&mut app, 340).pop().unwrap();
+        let status = screen_of(&mut app, 360).pop().unwrap();
         assert!(
             status.contains("l back") && !status.contains("h back"),
             "{status}"
@@ -14049,6 +14576,7 @@ mod tests {
             chat_id: -500,
             topic: Some(Topic::Thread(9)),
             page: Page::Older(1),
+            asked: app.history_asked,
             messages: Some(Vec::new()),
         });
         let comments = app.comments.as_mut().unwrap();
@@ -14126,6 +14654,7 @@ mod tests {
             chat_id: -500,
             topic: Some(Topic::Thread(9)),
             page: Page::Latest,
+            asked: app.history_asked,
             messages: Some(comments),
         });
         (channel, post)
@@ -14133,16 +14662,21 @@ mod tests {
 
     /// A comment in thread 9 of group -500 answering message `to` there.
     fn comment_to(id: i64, to: i64, text: &str) -> tdlib_rs::types::Message {
+        answer(-500, id, to, text)
+    }
+
+    /// Message `id` of a chat, answering message `to` there.
+    fn answer(chat_id: i64, id: i64, to: i64, text: &str) -> tdlib_rs::types::Message {
         use tdlib_rs::{enums, types};
         types::Message {
             reply_to: Some(enums::MessageReplyTo::Message(
                 types::MessageReplyToMessage {
-                    chat_id: -500,
+                    chat_id,
                     message_id: to,
                     ..Default::default()
                 },
             )),
-            ..tdlib_text(-500, id, text)
+            ..tdlib_text(chat_id, id, text)
         }
     }
 
@@ -14518,16 +15052,17 @@ mod tests {
             message_id: post,
             thread: Ok((-500, 9)),
         });
-        let failed = |page| TgEvent::History {
+        let failed = |app: &App, page| TgEvent::History {
             chat_id: -500,
             topic: Some(Topic::Thread(9)),
             page,
+            asked: app.history_asked,
             messages: None,
         };
         // Writing one meanwhile, which can still be sent.
         press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
         press(&mut app, KeyCode::Char('o'), KeyModifiers::NONE);
-        app.on_tg(failed(Page::Latest));
+        app.on_tg(failed(&app, Page::Latest));
         assert_eq!(app.focus, Focus::CommentInput, "the keys stay in their box");
         let comments = app.comments.as_ref().expect("still up");
         assert_eq!(comments.open.composer.lines(), ["o"]);
@@ -14541,7 +15076,7 @@ mod tests {
         // An older page that fails leaves them up, to be asked for again.
         open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "hi")]);
         app.comments.as_mut().unwrap().open.loading = Some(Page::Older(1));
-        app.on_tg(failed(Page::Older(1)));
+        app.on_tg(failed(&app, Page::Older(1)));
         let comments = app.comments.as_ref().expect("still up");
         assert_eq!(comments.open.loading, None);
     }
@@ -14663,6 +15198,7 @@ mod tests {
             chat_id: -500,
             topic: Some(Topic::Thread(9)),
             page: Page::Older(5),
+            asked: app.history_asked,
             messages: Some(Vec::new()),
         });
         assert_eq!(loading(&app), None, "none older");
@@ -15697,7 +16233,7 @@ mod tests {
         open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "hi")]);
         screen_rows(&mut app, 100);
         assert!(app.comments_popup());
-        let moving = |app: &mut App| app.motion.next_frame(Instant::now(), None).is_some();
+        let moving = |app: &mut App| app.next_frame(Instant::now()).is_some();
         assert!(!moving(&mut app), "as their pane, nothing fades");
         press(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
         screen_rows(&mut app, 100);
@@ -16282,6 +16818,7 @@ mod tests {
             chat_id,
             topic: None,
             message_id,
+            opening: false,
         };
         let mut jumps = Jumps::default();
         jumps.leave(at(1, None));
@@ -16439,8 +16976,14 @@ mod tests {
             .keys()
             .copied()
             .collect();
-        app.open.as_mut().unwrap().loading = Some(Page::Around(1));
+        // The page it was opening with says nothing: nobody jumped.
+        let open = app.open.as_mut().unwrap();
+        (open.loading, open.unread_line) = (Some(Page::Around(1)), Some(0));
+        app.status = None;
         app.on_history((chat, topic), Page::Around(1), Some(Vec::new()));
+        assert_eq!(app.status, None);
+        app.open.as_mut().unwrap().loading = Some(Page::Around(77));
+        app.on_history((chat, topic), Page::Around(77), Some(Vec::new()));
         let after: Vec<i64> = app
             .open
             .as_ref()
@@ -16450,6 +16993,7 @@ mod tests {
             .copied()
             .collect();
         assert_eq!(before, after);
+        assert_eq!(app.open.as_ref().unwrap().loading, None);
         assert_eq!(
             app.status.as_deref(),
             Some("That message isn't in this topic")
@@ -17718,6 +18262,7 @@ mod tests {
             chat_id: other,
             topic: None,
             message_id: None,
+            opening: false,
         };
         app.jumps.leave(elsewhere);
         for key in ['o', 'i'] {
@@ -18002,6 +18547,2986 @@ mod tests {
         assert!(picker.search_at().is_none(), "links aren't searched for");
         press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert!(app.picker.is_none(), "Ctrl-c closes it");
+        assert!(app.quit_deadline.is_none(), "without quitting");
+    }
+
+    /// `S` (unless it's up already) typed `typed` and paused, which asked
+    /// TDLib for the first page.
+    fn search_everywhere_for(app: &mut App, typed: &str) {
+        if app.global_search.is_none() {
+            press(app, KeyCode::Char('S'), KeyModifiers::SHIFT);
+            assert!(app.global_search.is_some(), "S opens it");
+        }
+        for c in typed.chars() {
+            press(app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        let asked = app.global_asked;
+        app.search_everywhere(Instant::now() + picker::SEARCH_AFTER);
+        assert_eq!(app.global_asked, asked + 1, "asked once typing paused");
+    }
+
+    fn found_everywhere(
+        app: &App,
+        query: &str,
+        messages: Vec<tdlib_rs::types::Message>,
+    ) -> TgEvent {
+        TgEvent::FoundEverywhere {
+            request: app.global_asked,
+            query: query.into(),
+            page: Ok((messages, String::new())),
+        }
+    }
+
+    #[test]
+    fn capital_s_lists_messages_found_in_every_chat_with_the_words_lit() {
+        let mut app = test_app("search-everywhere");
+        app.focus = Focus::Chats;
+        let open = app.open.as_ref().unwrap().chat_id;
+        let other = (app.chats.ids().iter().copied())
+            .find(|&id| app.chats.get(id).is_some_and(|c| c.is_private) && !app.chats.is_secret(id))
+            .unwrap();
+        // Letters are typed as they are, `j` and `k` too.
+        search_everywhere_for(&mut app, "tokyo jk");
+        assert_eq!(app.global_search.as_ref().unwrap().query, "tokyo jk");
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        search_everywhere_for(&mut app, "tokyo");
+        assert!(app.popup_open(), "nothing is read under it");
+
+        let found = vec![
+            tdlib_text(other, 901, "Landing in Tokyo at nine"),
+            tdlib_text(open, 77, "see you"),
+        ];
+        // An answer to an older request is dropped.
+        let mut stale = found_everywhere(&app, "tokyo", found.clone());
+        if let TgEvent::FoundEverywhere { request, .. } = &mut stale {
+            *request -= 1;
+        }
+        app.on_tg(stale);
+        assert!(app.global_search.as_ref().unwrap().rows.is_empty());
+        app.on_tg(found_everywhere(&app, "tokyo", found));
+
+        // Its colors as they are, not fading in.
+        app.settings.animations = false;
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let rows: Vec<String> = (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        let title = app.chats.title(other).unwrap();
+        assert!(
+            rows.iter().any(|r| r.contains("Search all chats")),
+            "{rows:#?}"
+        );
+        let message = (rows.iter())
+            .position(|r| r.contains("Landing in Tokyo at nine"))
+            .unwrap();
+        assert!(
+            rows[message - 1].contains(title),
+            "the message under its chat: {rows:#?}"
+        );
+        assert!(
+            rows[message + 2].contains("Maya Chen: see you"),
+            "who sent it in a group: {rows:#?}"
+        );
+        let lit: String = buf
+            .content()
+            .iter()
+            .filter(|c| c.bg == app.colors.search)
+            .map(|c| c.symbol())
+            .collect();
+        assert_eq!(lit, "Tokyo", "only the word, as the message has it");
+        let hints = rows.last().unwrap();
+        assert!(hints.contains("Enter go to it"), "{hints}");
+    }
+
+    #[test]
+    fn enter_on_a_message_found_everywhere_opens_its_chat_there_and_ctrl_o_comes_back() {
+        let mut app = test_app("search-everywhere-enter");
+        app.focus = Focus::Chats;
+        let open = app.open.as_ref().unwrap().chat_id;
+        let other = (app.chats.ids().iter().copied())
+            .find(|&id| id != open && !app.chats.is_forum(id) && !app.chats.is_saved(id))
+            .unwrap();
+        search_everywhere_for(&mut app, "tokyo");
+        let found = vec![
+            tdlib_text(open, 77, "tokyo"),
+            tdlib_text(other, 901, "tokyo"),
+        ];
+        app.on_tg(found_everywhere(&app, "tokyo", found));
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.global_search.is_none());
+        let now_open = app.open.as_ref().unwrap();
+        assert_eq!(now_open.chat_id, other);
+        assert_eq!(now_open.loading, Some(Page::Around(901)), "at the message");
+        assert_eq!(app.focus, Focus::Messages);
+
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        assert_eq!(
+            app.open.as_ref().unwrap().chat_id,
+            open,
+            "Ctrl-o comes back"
+        );
+    }
+
+    /// Message `at` of 60 in another chat, saying `text` among one-line
+    /// others, found with `S` and gone to with Enter: its page has come.
+    fn gone_to_found(tag: &str, at: i64, text: &str) -> App {
+        let mut app = test_app(tag);
+        let hit = tdlib_text(another_chat(&app), 1000 + at, text);
+        search_everywhere_for(&mut app, "tokyo");
+        app.on_tg(found_everywhere(&app, "tokyo", vec![hit.clone()]));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        its_page_comes(&mut app, hit);
+        app
+    }
+
+    /// Message `at` of 60 in another chat, saying `text` among one-line
+    /// others, landed on: its page has come.
+    fn gone_to(tag: &str, at: i64, text: &str) -> App {
+        let mut app = test_app(tag);
+        let there = tdlib_text(another_chat(&app), 1000 + at, text);
+        app.enter_chat(there.chat_id);
+        app.focus = Focus::Messages;
+        app.land(Pane::Chat, there.id, Light::Bubble("tokyo".into()));
+        its_page_comes(&mut app, there);
+        app
+    }
+
+    /// A chat that isn't open, nor a forum or Saved Messages.
+    fn another_chat(app: &App) -> i64 {
+        let open = app.open.as_ref().unwrap().chat_id;
+        (app.chats.ids().iter().copied())
+            .find(|&id| id != open && !app.chats.is_forum(id) && !app.chats.is_saved(id))
+            .unwrap()
+    }
+
+    /// The page round `there`, gone to among 1001 to 1060, comes after a
+    /// frame drawn while it was on its way.
+    fn its_page_comes(app: &mut App, there: tdlib_rs::types::Message) {
+        screen(app);
+        let (chat_id, id) = (there.chat_id, there.id);
+        let mut page = page_of(chat_id, 1001..=1060).unwrap();
+        page[id as usize - 1001] = there;
+        app.on_history((chat_id, None), Page::Around(id), Some(page));
+    }
+
+    /// The rows inside the history's border, and what's lit in the search
+    /// color.
+    fn history_and_lit(app: &mut App) -> (Vec<String>, String) {
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|f| ui::draw(f, app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let pane = app.mouse.history;
+        let rows = (pane.y + 1..pane.bottom() - 1)
+            .map(|y| {
+                (pane.x..pane.right())
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect()
+            })
+            .collect();
+        let lit = (buf.content().iter())
+            .filter(|c| c.bg == app.colors.search)
+            .map(|c| c.symbol())
+            .collect();
+        (rows, lit)
+    }
+
+    /// The history row "Tokyo" is on, and how many rows there are.
+    fn tokyo_row(app: &mut App) -> (usize, usize) {
+        let (rows, _) = history_and_lit(app);
+        let at = rows.iter().position(|r| r.contains("Tokyo"));
+        (at.unwrap_or_else(|| panic!("{rows:#?}")), rows.len())
+    }
+
+    #[test]
+    fn a_message_landed_on_stays_in_the_middle_until_the_view_moves() {
+        let mut app = gone_to("landed-middle", 30, "Landing in Tokyo at nine");
+        let (at, height) = tokyo_row(&mut app);
+        assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+        assert_eq!(tokyo_row(&mut app).0, at, "and stays there");
+
+        // The wheel scrolls from there, rather than being pulled back.
+        app.open.as_mut().unwrap().scroll_lines(3);
+        assert_eq!(tokyo_row(&mut app).0, at - 3);
+        assert_eq!(tokyo_row(&mut app).0, at - 3);
+
+        // The next message is in view already, so a key moves only the cursor.
+        let mut app = gone_to("landed-middle-key", 30, "Landing in Tokyo at nine");
+        let (at, _) = tokyo_row(&mut app);
+        press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+        assert_eq!(tokyo_row(&mut app).0, at);
+        assert!(app.open.as_ref().unwrap().landed.is_none());
+    }
+
+    #[test]
+    fn a_found_message_taller_than_the_pane_shows_its_words() {
+        let text = format!("{}Tokyo{}", "above\n".repeat(70), "\nbelow".repeat(70));
+        let mut app = gone_to_found("found-tall", 30, &text);
+        let (at, height) = tokyo_row(&mut app);
+        assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+
+        // The first in plain sight, not one a spoiler hides.
+        let mut app = gone_to_found("found-tall-spoiler", 30, &format!("tokyo\n{text}"));
+        let open = app.open.as_mut().unwrap();
+        open.messages.get_mut(&1030).unwrap().styles = vec![crate::messages::Styled {
+            range: 0..5,
+            format: crate::messages::Format {
+                spoiler: true,
+                ..Default::default()
+            },
+        }];
+        let (at, height) = tokyo_row(&mut app);
+        assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+        // Showing what it hides leaves the view there.
+        app.open.as_mut().unwrap().reveal_spoilers(1030);
+        assert_eq!(tokyo_row(&mut app).0, at);
+    }
+
+    #[test]
+    fn a_message_landed_on_in_an_album_is_the_one_in_the_middle() {
+        // Photos share a bubble, here taller than the pane; files, here in
+        // an album that isn't, have one each.
+        for (photos, first) in [(true, 1001), (false, 1040)] {
+            let mut app = gone_to("landed-album", 45, "");
+            let open = app.open.as_mut().unwrap();
+            for (&id, msg) in open
+                .messages
+                .range_mut(first..=1045 + 5 * i64::from(photos))
+            {
+                msg.album = 7;
+                msg.preview = photos.then_some(crate::messages::Preview {
+                    file_id: id as i32,
+                    width: 800,
+                    height: 600,
+                    thumbnail: None,
+                    look: crate::messages::Look::Photo,
+                });
+            }
+            screen(&mut app);
+            let (rows, _) = history_and_lit(&mut app);
+            let open = app.open.as_ref().unwrap();
+            let spans = &open.layout.as_ref().unwrap().spans;
+            let span = |id| *spans.iter().find(|(m, ..)| *m == id).unwrap();
+            let album = span(1045).2 - span(first).1;
+            assert_eq!(album > rows.len(), photos, "{album} rows");
+            let anchor = open.scroll.unwrap();
+            let top = span(anchor.msg_id).1 + anchor.offset;
+            let (_, start, end) = span(1045);
+            let middle = ((start + end) / 2).checked_sub(top).unwrap();
+            assert!(middle.abs_diff(rows.len() / 2) <= 2, "row {middle}");
+        }
+    }
+
+    #[test]
+    fn a_found_message_edited_keeps_its_words_in_the_middle() {
+        let long = |above: usize| format!("{}Tokyo{}", "above\n".repeat(above), "\nx".repeat(70));
+        let mut app = gone_to_found("found-edited", 30, &long(70));
+        let (at, _) = tokyo_row(&mut app);
+        for above in [120, 40] {
+            let open = app.open.as_mut().unwrap();
+            let edited = tdlib_text(open.chat_id, 1030, &long(above));
+            open.set_content(1030, &edited.content);
+            assert_eq!(tokyo_row(&mut app).0, at, "{above} above");
+        }
+    }
+
+    fn document(name: &str, caption: &str) -> MessageContent {
+        MessageContent::MessageDocument(tdlib_rs::types::MessageDocument {
+            document: tdlib_rs::types::Document {
+                file_name: name.into(),
+                mime_type: String::new(),
+                minithumbnail: None,
+                thumbnail: None,
+                document: Default::default(),
+            },
+            caption: tdlib_rs::types::FormattedText {
+                text: caption.into(),
+                ..Default::default()
+            },
+        })
+    }
+
+    #[test]
+    fn only_the_senders_words_are_lit_in_the_search_of_every_chat() {
+        let mut app = test_app("search-everywhere-label");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        search_everywhere_for(&mut app, "file");
+        let mut hit = tdlib_text(chat_id, 1, "");
+        hit.content = document("a.pdf", "this FILE");
+        app.on_tg(found_everywhere(&app, "file", vec![hit]));
+        // Its colors as they are, not fading in.
+        app.settings.animations = false;
+        assert_eq!(history_and_lit(&mut app).1, "FILE");
+
+        // Nor anything in what tuigram says of an event.
+        let mut app = test_app("search-everywhere-event");
+        search_everywhere_for(&mut app, "rust");
+        let mut hit = tdlib_text(chat_id, 1, "");
+        hit.content = tdlib_rs::enums::MessageContent::MessageChatChangeTitle(
+            tdlib_rs::types::MessageChatChangeTitle {
+                title: "[Dev] Rust news".into(),
+            },
+        );
+        app.on_tg(found_everywhere(&app, "rust", vec![hit]));
+        app.settings.animations = false;
+        let (_, lit) = history_and_lit(&mut app);
+        assert_eq!(lit, "");
+        assert!(screen(&mut app).concat().contains("Rust news"));
+
+        // Nor is the label in the chat, where Enter goes past it.
+        let mut app = gone_to_found("found-label", 30, "");
+        app.open.as_mut().unwrap().landed.as_mut().unwrap().light = Light::Words("file".into());
+        let content = document(
+            "a.pdf",
+            &format!("{}FILE{}", "x\n".repeat(70), "\nx".repeat(70)),
+        );
+        app.open.as_mut().unwrap().set_content(1030, &content);
+        let (rows, lit) = history_and_lit(&mut app);
+        assert_eq!(lit, "FILE");
+        let at = rows.iter().position(|r| r.contains("FILE")).unwrap();
+        assert!(at.abs_diff(rows.len() / 2) <= 1, "row {at}");
+        // Anew, as the light fades from the first draw on.
+        let mut app = gone_to_found("found-label-short", 30, "");
+        app.open.as_mut().unwrap().landed.as_mut().unwrap().light = Light::Words("file".into());
+        let short = document("a.pdf", "this FILE");
+        app.open.as_mut().unwrap().set_content(1030, &short);
+        assert_eq!(history_and_lit(&mut app).1, "FILE", "the label in sight");
+        // But the file's name is the sender's.
+        assert_eq!(
+            app.open.as_ref().unwrap().messages[&1030].label,
+            "[File: ".len()
+        );
+    }
+
+    #[test]
+    fn a_spoiler_shown_in_a_found_message_leaves_the_view_and_the_light() {
+        // However far into it the words are.
+        for above in [0, 5, 10, 25] {
+            let text = format!("{}Tokyo{}", "above\n".repeat(above), "\nbelow".repeat(70));
+            let mut app = gone_to_found("found-reveal", 30, &text);
+            app.settings.animations = true;
+            let msg = app.open.as_mut().unwrap().messages.get_mut(&1030).unwrap();
+            msg.styles = vec![crate::messages::Styled {
+                range: text.len() - 5..text.len(),
+                format: crate::messages::Format {
+                    spoiler: true,
+                    ..Default::default()
+                },
+            }];
+            let (at, _) = tokyo_row(&mut app);
+            assert!(app.open.as_mut().unwrap().reveal_spoilers(1030));
+            assert_eq!(tokyo_row(&mut app).0, at, "{above} above");
+            let landed = app.open.as_ref().unwrap().landed.as_ref();
+            assert!(landed.is_some_and(|l| l.lit > 0.0), "{above} above");
+        }
+    }
+
+    #[test]
+    fn a_tall_found_message_shows_the_longest_word_not_an_a_before_it() {
+        let text = format!("a plan{}a flight to Tokyo", "\nabove".repeat(90));
+        let mut app = gone_to_found("found-main-word", 30, &text);
+        let landed = app.open.as_mut().unwrap().landed.as_mut().unwrap();
+        (landed.light, landed.at) = (Light::Words("a to tokyo".into()), None);
+        let (at, height) = tokyo_row(&mut app);
+        assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+    }
+
+    #[test]
+    fn a_message_to_land_on_that_could_not_be_loaded_leaves_the_view_alone() {
+        let mut app = gone_to("landed-refused-far", 30, "Landing in Tokyo at nine");
+        history_and_lit(&mut app);
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.land(Pane::Chat, 5, Light::Bubble(String::new()));
+        app.on_history((chat_id, None), Page::Around(5), None);
+        history_and_lit(&mut app);
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(open.loading, None);
+        assert_eq!(open.selected, Some(1030));
+        assert!(open.landed.is_none());
+    }
+
+    #[test]
+    fn the_words_found_light_up_in_their_message_and_fade_out() {
+        let mut app = gone_to_found("found-lit", 30, "Landing in Tokyo at nine");
+        assert!(app.next_frame(Instant::now()).is_none());
+        history_and_lit(&mut app);
+        let moving = app.next_frame(Instant::now());
+        assert!(moving.is_some(), "from the first frame it's on");
+        // Started later than now, however long a draw takes.
+        app.motion.found(Instant::now() + Duration::from_secs(60));
+        assert_eq!(history_and_lit(&mut app).1, "Tokyo", "only the word");
+
+        let ago = |d| Instant::now().checked_sub(d).unwrap();
+        app.motion.found(ago(motion::FOUND / 2));
+        history_and_lit(&mut app);
+        let lit = app.open.as_ref().unwrap().landed.as_ref().unwrap().lit;
+        assert!(lit > 0.0 && lit < 1.0, "fading: {lit}");
+
+        app.motion.found(ago(motion::FOUND + motion::GLOW_FRAME));
+        assert_eq!(history_and_lit(&mut app).1, "", "faded out");
+        assert!(app.next_frame(Instant::now()).is_none());
+        assert_eq!(history_and_lit(&mut app).1, "", "and not again");
+        assert!(app.next_frame(Instant::now()).is_none());
+
+        // With animations off it's in the middle, but nothing lights up.
+        let mut app = gone_to_found("found-unlit", 30, "Landing in Tokyo at nine");
+        app.settings.animations = false;
+        assert_eq!(history_and_lit(&mut app).1, "");
+        assert!(app.next_frame(Instant::now()).is_none());
+    }
+
+    #[test]
+    fn a_message_found_with_no_word_in_sight_draws_no_fade() {
+        for (words, fades) in [("tokyo", true), ("", false), ("paris", false)] {
+            let mut app = gone_to_found("found-no-word", 30, "Landing in Tokyo at nine");
+            app.settings.animations = true;
+            app.motion = Default::default();
+            app.open.as_mut().unwrap().landed.as_mut().unwrap().light = Light::Words(words.into());
+            let now = Instant::now();
+            history_and_lit(&mut app);
+            let next = app.next_frame(now);
+            assert_eq!(next.is_some(), fades, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn the_words_found_fade_without_touching_what_a_chats_own_search_lit() {
+        let mut app = gone_to_found("found-and-search", 30, "Landing in Tokyo at nine");
+        history_and_lit(&mut app);
+        let search = |words: &str| {
+            let ask = crate::search::parse(words).unwrap();
+            Some(MessageSearch::new(words.into(), ask))
+        };
+        app.open.as_mut().unwrap().search = search("landing");
+        app.motion.found(Instant::now() + Duration::from_secs(60));
+        assert_eq!(history_and_lit(&mut app).1, "LandingTokyo");
+        let past = Instant::now().checked_sub(motion::FOUND / 2).unwrap();
+        app.motion.found(past);
+        assert_eq!(history_and_lit(&mut app).1, "Landing", "only Tokyo fades");
+        // Searched for too, it stays lit throughout.
+        app.open.as_mut().unwrap().search = search("tokyo");
+        assert_eq!(history_and_lit(&mut app).1, "Tokyo");
+    }
+
+    #[test]
+    fn what_has_takes_is_said_whole_in_the_search_of_every_chat() {
+        let mut app = test_app("search-everywhere-has");
+        press(&mut app, KeyCode::Char('S'), KeyModifiers::SHIFT);
+        for c in "has:foo".chars() {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        app.search_everywhere(Instant::now() + picker::SEARCH_AFTER);
+        let shown = screen_sized(&mut app, 80, 24).join("\n");
+        assert!(shown.contains("audio"), "{shown}");
+    }
+
+    #[test]
+    fn lines_pasted_into_a_search_stay_apart_however_the_terminal_ends_them() {
+        for pasted in ["trip\nplans", "trip\rplans", "trip\r\nplans"] {
+            let mut app = test_app("search-everywhere-lines");
+            press(&mut app, KeyCode::Char('S'), KeyModifiers::SHIFT);
+            app.on_terminal_event(Event::Paste(pasted.into()));
+            assert_eq!(app.global_search.as_ref().unwrap().query, "trip plans");
+        }
+    }
+
+    #[test]
+    fn lines_pasted_into_the_picker_stay_apart_however_the_terminal_ends_them() {
+        for pasted in ["trip\nplans", "trip\rplans", "trip\r\nplans"] {
+            let mut app = test_app("picker-lines");
+            press(&mut app, KeyCode::Char('s'), KeyModifiers::NONE);
+            app.on_terminal_event(Event::Paste(pasted.into()));
+            assert_eq!(app.picker.as_ref().unwrap().query, "trip plans");
+        }
+    }
+
+    #[test]
+    fn a_paste_into_the_search_of_every_chat_takes_an_old_refusal_down() {
+        let mut app = test_app("search-everywhere-paste");
+        search_everywhere_for(&mut app, "tokyo");
+        app.status = Some("Too Many Requests".into());
+        app.on_terminal_event(Event::Paste("kyoto".into()));
+        assert_eq!(app.status, None);
+    }
+
+    #[test]
+    fn ctrl_o_to_a_chat_left_while_it_was_opening_reads_nothing_unseen() {
+        for by_gu in [false, true] {
+            let (mut app, place) = just_opened("jump-while-opening");
+            let chat_id = place.0;
+            app.chats.set_unread(chat_id, 200);
+            app.chats.set_read_inbox(chat_id, 1300);
+            let mut open = OpenChat::new(chat_id);
+            open.open_at_unread(1300);
+            app.show_messages(open);
+            app.on_history(place, Page::Around(1300), None);
+            if by_gu {
+                app.go_to_unread();
+            } else {
+                let here = app.here().unwrap();
+                app.jumps.leave(here);
+                app.land(Pane::Chat, 400, Light::Bubble(String::new()));
+                app.on_history(place, Page::Around(400), page_of(chat_id, 380..=440));
+            }
+            press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+            assert_eq!(
+                app.open.as_ref().unwrap().loading,
+                Some(Page::Around(1300)),
+                "back to the first unread one, gu: {by_gu}"
+            );
+            app.on_history(place, Page::Around(1300), page_of(chat_id, 1290..=1340));
+            app.mark_seen();
+            let open = app.open.as_ref().unwrap();
+            assert_eq!((open.selected, open.seen), (Some(1301), 0));
+        }
+    }
+
+    #[test]
+    fn ctrl_o_to_where_you_followed_the_newest_goes_to_the_newest() {
+        let (mut app, place) = just_opened("jump-from-newest");
+        app.on_history(place, Page::Latest, page_of(place.0, 1001..=1060));
+        // Where "Unread messages" shows, all read since.
+        app.open.as_mut().unwrap().unread_line = Some(1030);
+        let here = app.here().unwrap();
+        app.jumps.leave(here);
+        app.jump_to_message(Pane::Chat, 400);
+        app.on_history(place, Page::Around(400), page_of(place.0, 380..=440));
+        app.open.as_mut().unwrap().seen = 1060;
+        // Again before its page lands, too.
+        for key in ['o', 'i', 'o'] {
+            press(&mut app, KeyCode::Char(key), KeyModifiers::CONTROL);
+            let want = match key {
+                'o' => Page::Latest,
+                _ => Page::Around(400),
+            };
+            assert_eq!(app.open.as_ref().unwrap().loading, Some(want));
+        }
+        // A newest page that begins past "Unread messages" is it all the
+        // same, with TDLib's count still from before they were read, too.
+        app.chats.set_unread(place.0, 30);
+        app.on_history(place, Page::Latest, page_of(place.0, 1041..=1060));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!((open.newest_id(), open.selected), (Some(1060), None));
+    }
+
+    #[test]
+    fn moving_in_a_chat_with_nothing_loaded_yet_does_not_get_it_read_unseen() {
+        for wheel in [false, true] {
+            // Refused, or with nothing read yet and its page on its way.
+            for read in [1300, 0] {
+                let (mut app, place) = just_opened("moved-while-empty");
+                let mut open = OpenChat::new(place.0);
+                open.open_at_unread(read);
+                app.show_messages(open);
+                if read > 0 {
+                    app.on_history(place, Page::Around(read), None);
+                }
+                match wheel {
+                    true => app.wheel_messages(Pane::Chat, 3),
+                    false => app.move_message_cursor(Pane::Chat, 1),
+                }
+                comes(&mut app, 2000);
+                let open = app.open.as_ref().unwrap();
+                let first = open.loading.unwrap();
+                let page = match read {
+                    0 => 1301..=1400,
+                    _ => 1290..=1390,
+                };
+                assert_eq!(first, open.first_page(), "wheel: {wheel}");
+                app.on_history(place, first, page_of(place.0, page));
+                app.mark_seen();
+                let open = app.open.as_ref().unwrap();
+                assert_eq!((open.selected, open.seen), (Some(1301), 0), "{read}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_chat_following_the_newest_isnt_opening_while_one_it_missed_loads() {
+        let (mut app, place) = just_opened("following-missed");
+        app.on_history(place, Page::Latest, page_of(place.0, 1001..=1060));
+        let open = app.open.as_mut().unwrap();
+        (open.unread_line, open.at_newest) = (Some(1030), false);
+        open.loading = Some(Page::Newer(1060));
+        assert!(!app.here().unwrap().opening);
+        app.open.as_mut().unwrap().loading = None;
+        assert!(!app.here().unwrap().opening, "nor once it's refused");
+    }
+
+    #[test]
+    fn a_chat_never_read_opens_at_its_very_first_message() {
+        let (mut app, place) = just_opened("never-read");
+        let mut open = OpenChat::new(place.0);
+        open.open_at_unread(0);
+        app.show_messages(open);
+        let loading = |app: &App| app.open.as_ref().unwrap().loading;
+        assert_eq!(loading(&app), Some(Page::Around(1)));
+        app.on_history(place, Page::Around(1), page_of(place.0, 101..=125));
+        assert_eq!(loading(&app), Some(Page::Older(101)));
+        app.on_history(place, Page::Older(101), Some(Vec::new()));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!((open.selected, open.at_newest), (Some(101), false));
+    }
+
+    /// A chat whose last message read is 100, just opened with none unread:
+    /// a jump failed, and 200, 300 and 400 came before anything loaded.
+    fn came_after_a_failed_jump(tag: &str) -> (App, (i64, Option<Topic>)) {
+        let (mut app, place) = just_opened(tag);
+        app.chats.set_read_inbox(place.0, 100);
+        app.jump_to_message(Pane::Chat, 50);
+        app.on_history(place, Page::Around(50), None);
+        for id in [200, 300, 400] {
+            comes(&mut app, id);
+        }
+        app.chats.set_unread(place.0, 3);
+        assert_eq!(app.open.as_ref().unwrap().loading, Some(Page::Latest));
+        (app, place)
+    }
+
+    #[test]
+    fn what_came_after_a_failed_jump_is_not_read_when_the_page_leaves_some_out() {
+        let (mut app, place) = came_after_a_failed_jump("came-after-jump");
+        // TDLib may answer with only the last one.
+        app.on_history(place, Page::Latest, page_of(place.0, 400..=400));
+        app.mark_seen();
+        let open = app.open.as_ref().unwrap();
+        assert_eq!((open.seen, open.loading), (0, Some(Page::Around(100))));
+        let mut page = page_of(place.0, 100..=100).unwrap();
+        for id in [200, 300, 400] {
+            page.extend(page_of(place.0, id..=id).unwrap());
+        }
+        app.on_history(place, Page::Around(100), Some(page));
+        app.mark_seen();
+        let open = app.open.as_ref().unwrap();
+        assert_eq!((open.selected, open.seen), (Some(200), 0));
+
+        // Back with Ctrl-o to where the newest was followed.
+        let (mut app, place) = came_after_a_failed_jump("came-after-jump-back");
+        app.jumps.leave(Jump {
+            chat_id: place.0,
+            topic: None,
+            message_id: None,
+            opening: false,
+        });
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        app.on_history(place, Page::Latest, page_of(place.0, 400..=400));
+        app.mark_seen();
+        assert_eq!(app.open.as_ref().unwrap().seen, 0);
+
+        // `G` asks for the newest, whatever is before it.
+        let (mut app, place) = came_after_a_failed_jump("came-after-jump-g");
+        app.jump_to_newest(Pane::Chat);
+        app.on_history(place, Page::Latest, page_of(place.0, 400..=400));
+        app.mark_seen();
+        assert_eq!(app.open.as_ref().unwrap().seen, 400);
+    }
+
+    #[test]
+    fn what_came_after_a_failed_jump_is_not_read_after_an_empty_page_either() {
+        let (mut app, place) = came_after_a_failed_jump("came-after-empty");
+        app.on_history(place, Page::Latest, Some(Vec::new()));
+        let loading = app.open.as_ref().unwrap().loading;
+        assert_eq!(loading, Some(Page::Around(100)));
+
+        let (mut app, place) = came_after_a_failed_jump("came-after-empty-g");
+        app.jump_to_newest(Pane::Chat);
+        app.on_history(place, Page::Latest, Some(Vec::new()));
+        let loading = app.open.as_ref().unwrap().loading;
+        assert_eq!(loading, Some(Page::Latest), "`G` asked for the newest");
+    }
+
+    #[test]
+    fn once_the_only_unread_message_is_deleted_the_newest_is_followed() {
+        let (mut app, place) = just_opened("only-unread-deleted");
+        let last = tdlib_text(place.0, 100, "read");
+        app.chats.set_last_message(place.0, Some(&last), &[]);
+        let mut open = OpenChat::new(place.0);
+        open.open_at_unread(100);
+        app.show_messages(open);
+        app.on_history(place, Page::Around(100), page_of(place.0, 61..=100));
+        let open = app.open.as_ref().unwrap();
+        let now = (open.selected, open.at_newest, open.unread_after);
+        assert_eq!(now, (None, true, None));
+    }
+
+    #[test]
+    fn a_page_that_ends_where_you_read_to_goes_on_to_the_newer_ones() {
+        let (mut app, place) = just_opened("ends-where-read");
+        let mut open = OpenChat::new(place.0);
+        open.open_at_unread(100);
+        app.show_messages(open);
+        app.on_history(place, Page::Around(100), page_of(place.0, 51..=100));
+        let loading = app.open.as_ref().unwrap().loading;
+        assert_eq!(loading, Some(Page::Newer(100)));
+        app.on_history(place, Page::Newer(100), page_of(place.0, 101..=150));
+        assert_eq!(app.open.as_ref().unwrap().selected, Some(101));
+    }
+
+    #[test]
+    fn a_failed_first_jump_opens_past_what_was_read_since_unread_messages_showed() {
+        let (mut app, place) = just_opened("line-older-than-read");
+        app.open.as_mut().unwrap().unread_line = Some(50);
+        app.chats.set_unread(place.0, 3);
+        app.chats.set_read_inbox(place.0, 100);
+        app.jump_to_message(Pane::Chat, 20);
+        app.on_history(place, Page::Around(20), None);
+        let loading = app.open.as_ref().unwrap().loading;
+        assert_eq!(loading, Some(Page::Around(100)));
+    }
+
+    #[test]
+    fn a_click_on_a_message_is_where_you_went_not_the_first_unread_one() {
+        let (mut app, place) = just_opened("click-while-opening");
+        app.on_history(place, Page::Latest, page_of(place.0, 61..=100));
+        // With a page on its way to it, or not.
+        for loading in [None, Some(Page::Older(61)), Some(Page::Around(10))] {
+            let open = app.open.as_mut().unwrap();
+            (open.unread_after, open.loading) = (Some(10), loading);
+            app.click_message(Pane::Chat, 80);
+            if let Some(page) = loading {
+                app.on_history(place, page, page_of(place.0, 10..=60));
+            }
+            let open = app.open.as_ref().unwrap();
+            assert_eq!((open.selected, open.unread_after), (Some(80), None));
+        }
+    }
+
+    #[test]
+    fn a_refused_page_on_the_way_to_the_first_unread_message_reads_nothing() {
+        let on_the_way = |tag| {
+            let (mut app, place) = just_opened(tag);
+            app.chats.set_unread(place.0, 200);
+            app.chats.set_read_inbox(place.0, 100);
+            app.open.as_mut().unwrap().open_at_unread(100);
+            app.on_history(place, Page::Latest, page_of(place.0, 251..=300));
+            (app, place)
+        };
+        // Moved down to the newest meanwhile, the cursor goes back up.
+        let (mut app, place) = on_the_way("way-refused");
+        app.move_message_cursor(Pane::Chat, 1000);
+        app.on_history(place, Page::Older(251), None);
+        app.mark_seen();
+        let open = app.open.as_ref().unwrap();
+        assert_eq!((open.selected, open.seen), (Some(251), 0));
+
+        // Moved elsewhere, it stays there.
+        let (mut app, place) = on_the_way("way-refused-moved");
+        app.move_message_cursor(Pane::Chat, 20);
+        app.on_history(place, Page::Older(251), None);
+        assert_eq!(app.open.as_ref().unwrap().selected, Some(271));
+
+        // A newer page refused, the older ones still load, moved or not.
+        for moved in [0, 3] {
+            let (mut app, place) = just_opened("way-newer-refused");
+            app.chats.set_unread(place.0, 200);
+            app.chats.set_read_inbox(place.0, 100);
+            app.open.as_mut().unwrap().open_at_unread(100);
+            // Left out of the page, which was put together before it came.
+            comes(&mut app, 301);
+            app.on_history(place, Page::Latest, page_of(place.0, 251..=300));
+            let loading = |app: &App| app.open.as_ref().unwrap().loading;
+            assert_eq!(loading(&app), Some(Page::Newer(300)));
+            for _ in 0..moved {
+                press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+            }
+            app.on_history(place, Page::Newer(300), None);
+            assert_eq!(loading(&app), Some(Page::Older(251)), "moved {moved}");
+            assert!(app.open.as_ref().unwrap().finding_unread());
+            // Refused as well, it stops there, and the cursor is yours.
+            app.on_history(place, Page::Older(251), None);
+            let at = app.here().unwrap().message_id;
+            assert_eq!(at, (moved > 0).then_some(254), "moved {moved}");
+        }
+
+        // The other way round: moved once the older ones were refused.
+        let (mut app, place) = just_opened("way-both-refused");
+        app.chats.set_unread(place.0, 200);
+        app.chats.set_read_inbox(place.0, 100);
+        let mut open = OpenChat::new(place.0);
+        open.open_at_unread(100);
+        app.show_messages(open);
+        app.on_history(place, Page::Around(100), page_of(place.0, 200..=205));
+        app.on_history(place, Page::Older(200), None);
+        press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+        assert_eq!(app.here().unwrap().message_id, None, "still on its way");
+        app.on_history(place, Page::Newer(205), None);
+        assert_eq!(app.open.as_ref().unwrap().loading, None);
+        assert_eq!(app.here().unwrap().message_id, Some(201));
+    }
+
+    #[test]
+    fn a_newest_page_after_a_failed_jump_is_used_if_it_leaves_nothing_out() {
+        let (mut app, place) = came_after_a_failed_jump("came-after-whole");
+        let mut page = page_of(place.0, 61..=100).unwrap();
+        for id in [200, 300, 400] {
+            page.extend(page_of(place.0, id..=id).unwrap());
+        }
+        app.on_history(place, Page::Latest, Some(page));
+        assert_eq!(app.open.as_ref().unwrap().messages.len(), 43);
+    }
+
+    #[test]
+    fn a_chat_counted_unread_only_once_open_still_opens_at_its_first_unread_message() {
+        let (mut app, place) = just_opened("counted-late");
+        app.chats.set_read_inbox(place.0, 100);
+        app.chats.set_unread(place.0, 3);
+        app.on_history(place, Page::Latest, page_of(place.0, 361..=400));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(open.loading, Some(Page::Around(100)));
+    }
+
+    #[test]
+    fn a_jump_that_fails_after_g_takes_back_that_you_asked_for_the_newest() {
+        let (mut app, place) = just_opened("g-then-jump");
+        app.jump_to_newest(Pane::Chat);
+        app.chats.set_read_inbox(place.0, 100);
+        app.jump_to_message(Pane::Chat, 50);
+        app.on_history(place, Page::Around(50), None);
+        comes(&mut app, 400);
+        app.chats.set_unread(place.0, 3);
+        app.on_history(place, Page::Latest, page_of(place.0, 400..=400));
+        app.mark_seen();
+        let open = app.open.as_ref().unwrap();
+        assert_eq!((open.seen, open.loading), (0, Some(Page::Around(100))));
+    }
+
+    #[test]
+    fn a_short_chat_loads_older_messages_though_the_newer_ones_are_refused() {
+        let (mut app, place) = just_opened("newer-refused");
+        let mut open = OpenChat::new(place.0);
+        open.open_at_unread(100);
+        app.show_messages(open);
+        let loading = |app: &App| app.open.as_ref().unwrap().loading;
+        app.on_history(place, Page::Around(100), page_of(place.0, 99..=100));
+        assert_eq!(loading(&app), Some(Page::Newer(100)));
+        app.on_history(place, Page::Newer(100), None);
+        assert_eq!(loading(&app), Some(Page::Older(99)));
+        // Not one after the other for as long as both are refused.
+        app.on_history(place, Page::Older(99), None);
+        assert_eq!(loading(&app), None);
+    }
+
+    #[test]
+    fn with_what_was_loaded_deleted_a_refused_page_reads_nothing_unseen() {
+        let (mut app, place) = just_opened("deleted-and-refused");
+        app.chats.set_read_inbox(place.0, 100);
+        let mut open = OpenChat::new(place.0);
+        open.open_at_unread(100);
+        app.show_messages(open);
+        app.on_history(place, Page::Around(100), page_of(place.0, 96..=100));
+        let open = app.open.as_mut().unwrap();
+        assert_eq!(open.loading, Some(Page::Newer(100)));
+        open.messages.clear();
+        app.on_history(place, Page::Newer(100), None);
+        let loading = app.open.as_ref().unwrap().loading;
+        assert_eq!(loading, Some(Page::Around(100)), "not the newest page");
+    }
+
+    #[test]
+    fn a_cursor_moved_while_a_refused_page_loaded_is_where_you_are() {
+        // `j` on the way to the first unread message, or no key.
+        for (moved, here) in [(3, (Some(254), false)), (0, (None, true))] {
+            let (mut app, place) = just_opened("moved-and-refused");
+            app.chats.set_unread(place.0, 200);
+            app.chats.set_read_inbox(place.0, 100);
+            app.open.as_mut().unwrap().open_at_unread(100);
+            app.on_history(place, Page::Latest, page_of(place.0, 251..=300));
+            for _ in 0..moved {
+                press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+            }
+            assert!(app.here().unwrap().opening, "still on its way");
+            app.on_history(place, Page::Older(251), None);
+            let jump = app.here().unwrap();
+            assert_eq!((jump.message_id, jump.opening), here, "moved {moved}");
+            app.mark_seen();
+            assert_eq!(app.open.as_ref().unwrap().seen, 0, "nothing read");
+        }
+    }
+
+    #[test]
+    fn a_chat_emptied_as_it_opens_isnt_asked_for_without_end() {
+        let (mut app, place) = just_opened("emptied");
+        app.chats.set_read_inbox(place.0, 100);
+        let mut open = OpenChat::new(place.0);
+        open.open_at_unread(100);
+        app.show_messages(open);
+        app.on_history(place, Page::Around(100), Some(Vec::new()));
+        let loading = |app: &App| app.open.as_ref().unwrap().loading;
+        assert_eq!(loading(&app), Some(Page::Latest));
+        app.on_history(place, Page::Latest, Some(Vec::new()));
+        assert_eq!(loading(&app), None);
+    }
+
+    #[test]
+    fn the_first_unread_message_is_looked_for_in_older_pages_too() {
+        let (mut app, place) = just_opened("unread-is-older");
+        app.chats.set_unread(place.0, 200);
+        app.chats.set_read_inbox(place.0, 100);
+        let mut open = OpenChat::new(place.0);
+        open.open_at_unread(100);
+        app.show_messages(open);
+        app.on_history(place, Page::Around(100), Some(Vec::new()));
+        let mut oldest = 251;
+        app.on_history(place, Page::Latest, page_of(place.0, 251..=300));
+        // Left now, Ctrl-o comes back to the first unread message.
+        let here = app.here().unwrap();
+        assert!(here.opening && here.message_id.is_none());
+        while oldest > 101 {
+            // Pressed again on the way, `gu` changes nothing.
+            app.go_to_unread();
+            let loading = app.open.as_ref().unwrap().loading;
+            assert_eq!(loading, Some(Page::Older(oldest)));
+            app.on_history(
+                place,
+                Page::Older(oldest),
+                page_of(place.0, oldest - 50..=oldest - 1),
+            );
+            oldest -= 50;
+        }
+        // Keys and the wheel reach the newest, but read nothing: those
+        // before it aren't loaded yet.
+        app.move_message_cursor(Pane::Chat, 1000);
+        assert_eq!(app.open.as_ref().unwrap().selected, None);
+        app.mark_seen();
+        assert_eq!(app.open.as_ref().unwrap().seen, 0);
+        // Nothing says yet that it's the first.
+        app.on_history(place, Page::Older(101), page_of(place.0, 99..=100));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!((open.selected, open.loading), (Some(101), None));
+        app.mark_seen();
+        assert_eq!(app.open.as_ref().unwrap().seen, 0);
+
+        // `G` on the way goes to the newest, as you asked for it.
+        let (mut app, place) = just_opened("unread-is-older-g");
+        app.chats.set_unread(place.0, 200);
+        app.chats.set_read_inbox(place.0, 100);
+        app.open.as_mut().unwrap().open_at_unread(100);
+        app.on_history(place, Page::Latest, page_of(place.0, 251..=300));
+        assert!(app.open.as_ref().unwrap().finding_unread());
+        press(&mut app, KeyCode::Char('G'), KeyModifiers::SHIFT);
+        app.mark_seen();
+        app.on_history(place, Page::Older(251), page_of(place.0, 201..=250));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!((open.selected, open.seen), (None, 300));
+    }
+
+    #[test]
+    fn a_refused_side_is_made_up_for_after_a_jump_or_a_new_message_too() {
+        let short = |tag| {
+            let (mut app, place) = just_opened(tag);
+            let mut open = OpenChat::new(place.0);
+            open.open_at_unread(100);
+            app.show_messages(open);
+            app.on_history(place, Page::Around(100), page_of(place.0, 100..=105));
+            app.on_history(place, Page::Older(100), None);
+            assert_eq!(app.open.as_ref().unwrap().loading, Some(Page::Newer(105)));
+            (app, place)
+        };
+        let loading = |app: &App| app.open.as_ref().unwrap().loading;
+
+        // The page asked for in its place is dropped for a jump.
+        let (mut app, place) = short("side-jump");
+        app.jump_to_message(Pane::Chat, 50);
+        app.jump_to_message(Pane::Chat, 102);
+        assert_eq!(loading(&app), Some(Page::Older(100)));
+        app.on_history(place, Page::Older(100), None);
+        assert_eq!(loading(&app), Some(Page::Newer(105)));
+
+        // One that comes while the older side is asked for in place of the
+        // newer one still has the newer one asked for again.
+        let (mut app, place) = just_opened("side-missed");
+        let mut open = OpenChat::new(place.0);
+        open.open_at_unread(100);
+        app.show_messages(open);
+        app.on_history(place, Page::Around(100), page_of(place.0, 99..=100));
+        app.on_history(place, Page::Newer(100), None);
+        assert_eq!(loading(&app), Some(Page::Older(99)));
+        app.miss(Pane::Chat, tdlib_text(place.0, 200, "new"));
+        app.on_history(place, Page::Older(99), None);
+        assert_eq!(loading(&app), Some(Page::Newer(100)));
+        app.on_history(place, Page::Newer(100), None);
+        assert_eq!(loading(&app), None);
+    }
+
+    #[test]
+    fn with_all_that_was_loaded_deleted_what_comes_next_reads_nothing_unseen() {
+        let gone_to_newest = |tag| {
+            let (mut app, place) = just_opened(tag);
+            app.chats.set_unread(place.0, 250);
+            app.chats.set_read_inbox(place.0, 100);
+            let newest = tdlib_text(place.0, 350, "newest");
+            app.chats.set_last_message(place.0, Some(&newest), &[]);
+            app.jump_to_message(Pane::Chat, 350);
+            app.on_history(place, Page::Around(350), page_of(place.0, 350..=350));
+            let open = app.open.as_ref().unwrap();
+            assert_eq!((open.selected, open.at_newest), (Some(350), true));
+            (app, place)
+        };
+        let (mut app, place) = gone_to_newest("all-deleted");
+        app.on_tg(deleted(place.0, vec![350]));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(
+            (open.at_newest, open.loading),
+            (false, Some(Page::Around(100)))
+        );
+        comes(&mut app, 351);
+        app.mark_seen();
+        assert_eq!(app.open.as_ref().unwrap().seen, 0);
+
+        // None unread when they went, but some come before the page does,
+        // which leaves them out: not taken, though `G` was pressed before.
+        let (mut app, place) = gone_to_newest("all-deleted-after-g");
+        app.chats.set_unread(place.0, 0);
+        app.open.as_mut().unwrap().to_newest = true;
+        app.on_tg(deleted(place.0, vec![350]));
+        assert_eq!(app.open.as_ref().unwrap().loading, Some(Page::Latest));
+        app.chats.set_unread(place.0, 40);
+        app.chats.set_read_inbox(place.0, 350);
+        app.on_history(place, Page::Latest, page_of(place.0, 388..=390));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(
+            (open.messages.len(), open.loading),
+            (0, Some(Page::Around(350)))
+        );
+
+        // Nor before TDLib counts them as unread, a moment after they come.
+        let (mut app, place) = gone_to_newest("all-deleted-uncounted");
+        app.chats.set_unread(place.0, 0);
+        app.chats.set_read_inbox(place.0, 350);
+        app.on_tg(deleted(place.0, vec![350]));
+        for id in 351..=390 {
+            comes(&mut app, id);
+        }
+        // The last to come gone again, those before it still are.
+        app.on_tg(deleted(place.0, vec![390]));
+        app.on_history(place, Page::Latest, page_of(place.0, 387..=389));
+        app.mark_seen();
+        let open = app.open.as_ref().unwrap();
+        assert_eq!((open.loading, open.seen), (Some(Page::Around(350)), 0));
+
+        // `G` before the first page is in goes for that page, though what
+        // came meanwhile is deleted. Refused, the next page isn't `G`'s.
+        for (refused, taken) in [(false, 3), (true, 0)] {
+            let (mut app, place) = just_opened("deleted-before-gs-page");
+            comes(&mut app, 351);
+            app.jump_to_newest(Pane::Chat);
+            if refused {
+                app.on_history(place, Page::Latest, None);
+            }
+            app.on_tg(deleted(place.0, vec![351]));
+            app.chats.set_unread(place.0, 5);
+            app.chats.set_read_inbox(place.0, 350);
+            app.on_history(place, Page::Latest, page_of(place.0, 355..=357));
+            assert_eq!(app.open.as_ref().unwrap().messages.len(), taken);
+        }
+
+        // Following the newest, what came before them shows.
+        let (mut app, place) = just_opened("all-deleted-following");
+        app.on_history(place, Page::Latest, page_of(place.0, 301..=350));
+        assert_eq!(app.open.as_ref().unwrap().loading, None);
+        app.on_tg(deleted(place.0, (301..=350).collect()));
+        assert_eq!(app.open.as_ref().unwrap().loading, Some(Page::Latest));
+        // Refused, it isn't asked for again by a deletion elsewhere.
+        app.on_history(place, Page::Latest, None);
+        app.on_tg(deleted(place.0, vec![7]));
+        assert_eq!(app.open.as_ref().unwrap().loading, None);
+
+        // Nor is an older page on its way waited for: with one of yours sent
+        // since, it would seem to have nothing older.
+        let (mut app, place) = just_opened("all-deleted-older-loading");
+        app.on_history(place, Page::Latest, page_of(place.0, 341..=350));
+        assert_eq!(app.open.as_ref().unwrap().loading, Some(Page::Older(341)));
+        app.on_tg(deleted(place.0, (341..=350).collect()));
+        assert_eq!(app.open.as_ref().unwrap().loading, Some(Page::Latest));
+
+        // Nor does a `G` before that, there already or not, let what came
+        // unread since be left out.
+        for there in [true, false] {
+            let (mut app, place) = just_opened("all-deleted-following-g");
+            if there {
+                app.on_history(place, Page::Latest, page_of(place.0, 301..=350));
+            }
+            app.jump_to_newest(Pane::Chat);
+            if !there {
+                app.on_history(place, Page::Latest, page_of(place.0, 301..=350));
+            }
+            app.on_tg(deleted(place.0, (301..=350).collect()));
+            app.chats.set_unread(place.0, 40);
+            app.chats.set_read_inbox(place.0, 350);
+            app.on_history(place, Page::Latest, page_of(place.0, 388..=390));
+            app.mark_seen();
+            let open = app.open.as_ref().unwrap();
+            assert_eq!((open.loading, open.seen), (Some(Page::Around(350)), 0));
+        }
+
+        // A jump on its way goes on.
+        let (mut app, place) = gone_to_newest("all-deleted-jumping");
+        app.jump_to_message(Pane::Chat, 200);
+        app.on_tg(deleted(place.0, vec![350]));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(
+            (open.at_newest, open.loading),
+            (false, Some(Page::Around(200)))
+        );
+    }
+
+    #[test]
+    fn with_the_newer_side_refused_the_older_side_of_a_found_message_still_loads() {
+        let (mut app, place) = just_opened("landed-newer-refused");
+        app.on_history(place, Page::Latest, None);
+        app.jump_to_message(Pane::Chat, 97);
+        app.on_history(place, Page::Around(97), page_of(place.0, 95..=140));
+        app.load_newer_messages(Pane::Chat);
+        app.open.as_mut().unwrap().landed = Some(Landed::new(97, Light::Match("message".into())));
+        let loading = |app: &App| app.open.as_ref().unwrap().loading;
+        assert_eq!(loading(&app), Some(Page::Newer(140)));
+        app.on_history(place, Page::Newer(140), None);
+        assert_eq!(loading(&app), Some(Page::Older(95)));
+        app.on_history(place, Page::Older(95), None);
+        assert_eq!(loading(&app), None, "nor asked for without end");
+    }
+
+    #[test]
+    fn a_short_chat_loads_newer_messages_though_the_older_ones_are_refused() {
+        let (mut app, place) = just_opened("older-refused");
+        let mut open = OpenChat::new(place.0);
+        open.open_at_unread(100);
+        app.show_messages(open);
+        app.on_history(place, Page::Around(100), page_of(place.0, 100..=105));
+        app.on_history(place, Page::Older(100), None);
+        let loading = app.open.as_ref().unwrap().loading;
+        assert_eq!(loading, Some(Page::Newer(105)));
+    }
+
+    #[test]
+    fn a_message_that_fails_in_an_empty_chat_shows() {
+        let (mut app, place) = just_opened("fails-in-empty");
+        app.on_history(place, Page::Latest, Some(Vec::new()));
+        is_refused(&mut app, 900, 900);
+        assert!(loaded(&app, 900));
+    }
+
+    #[test]
+    fn a_short_page_of_a_chat_never_read_is_filled_up_from_the_newer_side() {
+        let (mut app, place) = just_opened("never-read-short");
+        let mut open = OpenChat::new(place.0);
+        open.open_at_unread(0);
+        app.show_messages(open);
+        let loading = |app: &App| app.open.as_ref().unwrap().loading;
+        app.on_history(place, Page::Around(1), page_of(place.0, 101..=105));
+        app.on_history(place, Page::Older(101), Some(Vec::new()));
+        assert_eq!(loading(&app), Some(Page::Newer(105)));
+        app.on_history(place, Page::Newer(105), page_of(place.0, 106..=150));
+        assert_eq!(loading(&app), None);
+        assert_eq!(app.open.as_ref().unwrap().selected, Some(101));
+    }
+
+    #[test]
+    fn a_refused_gu_leaves_the_view_where_it_is_when_an_older_page_comes() {
+        let (mut app, place) = just_opened("refused-gu");
+        app.on_history(place, Page::Latest, page_of(place.0, 1041..=1060));
+        let open = app.open.as_mut().unwrap();
+        (open.loading, open.unread_line) = (None, Some(500));
+        app.go_to_unread();
+        app.on_history(place, Page::Around(500), None);
+        app.on_history(place, Page::Older(1041), page_of(place.0, 941..=1040));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!((open.messages.len(), open.selected), (120, None));
+    }
+
+    #[test]
+    fn with_the_older_side_refused_the_newer_side_of_a_found_message_still_loads() {
+        let (mut app, place) = just_opened("landed-refused");
+        app.on_history(place, Page::Latest, None);
+        app.jump_to_message(Pane::Chat, 400);
+        app.open.as_mut().unwrap().landed = Some(Landed::new(400, Light::Match("message".into())));
+        app.on_history(place, Page::Around(400), page_of(place.0, 395..=405));
+        let loading = |app: &App| app.open.as_ref().unwrap().loading;
+        assert_eq!(loading(&app), Some(Page::Older(395)));
+        app.on_history(place, Page::Older(395), None);
+        assert_eq!(loading(&app), Some(Page::Newer(405)));
+        app.on_history(place, Page::Newer(405), None);
+        assert_eq!(loading(&app), None, "nor asked for without end");
+    }
+
+    #[test]
+    fn a_page_asked_for_on_an_earlier_visit_is_dropped() {
+        let (mut app, place) = just_opened("earlier-visit");
+        app.show_messages(OpenChat::new(place.0));
+        let before = app.history_asked;
+        app.show_messages(OpenChat::new(place.0));
+        for (asked, taken) in [(before, 0), (app.history_asked, 40)] {
+            app.on_tg(TgEvent::History {
+                chat_id: place.0,
+                topic: None,
+                page: Page::Latest,
+                asked,
+                messages: page_of(place.0, 1001..=1040),
+            });
+            assert_eq!(app.open.as_ref().unwrap().messages.len(), taken);
+        }
+    }
+
+    #[test]
+    fn the_first_unread_message_is_looked_for_past_your_own() {
+        for by_gu in [false, true] {
+            let (mut app, place) = just_opened("past-your-own");
+            let mut open = OpenChat::new(place.0);
+            open.open_at_unread(1000);
+            app.show_messages(open);
+            let mut page = page_of(place.0, 976..=1025).unwrap();
+            for message in page.iter_mut().filter(|m| m.id > 1000) {
+                message.is_outgoing = true;
+            }
+            app.on_history(place, Page::Around(1000), Some(page));
+            let newer = Some(Page::Newer(1025));
+            assert_eq!(app.open.as_ref().unwrap().loading, newer);
+            if by_gu {
+                let open = app.open.as_mut().unwrap();
+                (open.loading, open.selected) = (None, Some(990));
+                open.moved_by_hand();
+                app.go_to_unread();
+                assert_eq!(app.open.as_ref().unwrap().loading, newer);
+                // Again meanwhile: Ctrl-o still goes to where it was pressed.
+                app.go_to_unread();
+                assert_eq!(app.jumps.back.last().unwrap().message_id, Some(990));
+            }
+            // The cursor only passes your message, so its reactions stay.
+            let yours = app.open.as_mut().unwrap().messages.get_mut(&1025);
+            yours.unwrap().unread_reactions = true;
+            app.focus = Focus::Messages;
+            assert!(app.seen_unread().is_empty());
+            // An older page first, refused.
+            app.open.as_mut().unwrap().loading = Some(Page::Older(976));
+            app.on_history(place, Page::Older(976), None);
+            assert_eq!(app.open.as_ref().unwrap().loading, newer);
+            // That one refused too, it's asked for again as a message comes.
+            app.on_history(place, Page::Newer(1025), None);
+            assert_eq!(app.open.as_ref().unwrap().loading, None);
+            comes(&mut app, 1070);
+            assert_eq!(app.open.as_ref().unwrap().loading, newer);
+            app.open.as_mut().unwrap().missed = 0;
+            app.on_history(place, Page::Newer(1025), page_of(place.0, 1026..=1060));
+            let open = app.open.as_ref().unwrap();
+            assert_eq!((open.selected, open.unread_after), (Some(1026), None));
+        }
+    }
+
+    #[test]
+    fn an_old_message_that_fails_doesnt_stand_alone_in_a_chat_not_loaded() {
+        let (mut app, place) = just_opened("fails-alone");
+        app.on_history(place, Page::Latest, None);
+        is_refused(&mut app, 900, 900);
+        assert!(app.open.as_ref().unwrap().messages.is_empty());
+        // Nor once it's known, and fails again under another id.
+        is_refused(&mut app, 900, 901);
+        assert!(app.open.as_ref().unwrap().messages.is_empty());
+        app.load(Pane::Chat, Page::Latest);
+        app.on_history(place, Page::Latest, page_of(place.0, 850..=899));
+        assert!(app.open.as_ref().unwrap().messages.contains_key(&901));
+
+        // One that was shown alone stays, whatever its new id.
+        let (mut app, place) = just_opened("fails-shown-alone");
+        app.on_history(place, Page::Latest, None);
+        let sending = tdlib_rs::enums::MessageSendingState::Pending(Default::default());
+        let mut yours = tdlib_text(place.0, 900, "on its way");
+        (yours.is_outgoing, yours.sending_state) = (true, Some(sending));
+        app.on_update(Update::NewMessage(tdlib_rs::types::UpdateNewMessage {
+            message: yours,
+        }));
+        is_refused(&mut app, 900, 903);
+        assert!(app.open.as_ref().unwrap().messages.contains_key(&903));
+    }
+
+    #[test]
+    fn a_jump_called_off_by_a_click_leaves_the_rest_of_a_short_page_to_load() {
+        let (mut app, place) = just_opened("click-short");
+        app.on_history(place, Page::Latest, page_of(place.0, 96..=100));
+        app.jump_to_message(Pane::Chat, 20);
+        app.click_message(Pane::Chat, 98);
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(
+            (open.selected, open.loading),
+            (Some(98), Some(Page::Older(96)))
+        );
+
+        // With nothing older, the newer ones, and after a refusal or `gu`.
+        for then in ["click", "refused", "gu"] {
+            let (mut app, place) = just_opened("click-short-newer");
+            app.open.as_mut().unwrap().open_at_unread(100);
+            app.load(Pane::Chat, Page::Around(100));
+            app.on_history(place, Page::Around(100), page_of(place.0, 100..=105));
+            app.on_history(place, Page::Older(100), Some(Vec::new()));
+            app.click_message(Pane::Chat, 102);
+            app.jump_to_message(Pane::Chat, 500);
+            match then {
+                "click" => app.click_message(Pane::Chat, 102),
+                "refused" => app.on_history(place, Page::Around(500), None),
+                _ => app.show_unread(100),
+            }
+            let loading = app.open.as_ref().unwrap().loading;
+            assert_eq!(loading, Some(Page::Newer(105)), "{then}");
+        }
+    }
+
+    #[test]
+    fn with_the_unread_messages_deleted_since_gu_goes_to_the_newest() {
+        let (mut app, place) = just_opened("unread-deleted");
+        app.on_history(place, Page::Latest, page_of(place.0, 1001..=1060));
+        let open = app.open.as_mut().unwrap();
+        (open.unread_line, open.selected) = (Some(1060), Some(1020));
+        app.go_to_unread();
+        assert_eq!(app.open.as_ref().unwrap().selected, None);
+    }
+
+    #[test]
+    fn enter_on_a_message_found_in_a_forum_opens_its_topic() {
+        let mut app = test_app("search-everywhere-forum");
+        let forum = (app.chats.ids().iter().copied())
+            .find(|&id| app.chats.is_forum(id))
+            .unwrap();
+        let mut in_topic = tdlib_text(forum, 500, "tokyo");
+        in_topic.topic_id = Some(tdlib_rs::enums::MessageTopic::Forum(
+            tdlib_rs::types::MessageTopicForum { forum_topic_id: 31 },
+        ));
+        search_everywhere_for(&mut app, "tokyo");
+        let found = vec![in_topic, tdlib_text(forum, 400, "tokyo")];
+        app.on_tg(found_everywhere(&app, "tokyo", found));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(open.place(), (forum, Some(31)));
+        assert_eq!(open.loading, Some(Page::Around(500)));
+
+        // Without a topic named it's in General, whichever was open.
+        search_everywhere_for(&mut app, "tokyo");
+        app.on_tg(found_everywhere(
+            &app,
+            "tokyo",
+            vec![tdlib_text(forum, 400, "tokyo")],
+        ));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.focus, Focus::Messages);
+        let general = app.forum.as_ref().unwrap().general();
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(open.place(), (forum, Some(general)));
+        assert_eq!(open.loading, Some(Page::Around(400)));
+    }
+
+    #[test]
+    fn a_jump_that_fails_in_a_chat_just_opened_opens_it_as_usual() {
+        let mut app = test_app("landed-lost");
+        let forum = (app.chats.ids().iter().copied())
+            .find(|&id| app.chats.is_forum(id))
+            .unwrap();
+        app.enter_chat(forum);
+        app.enter_topic(app.forum.as_ref().unwrap().general());
+        app.land(Pane::Chat, 400, Light::Bubble(String::new()));
+        let place = app.open.as_ref().unwrap().destination();
+
+        // The message isn't in General after all.
+        let others = vec![tdlib_text(forum, 390, "filler")];
+        app.on_history(place, Page::Around(400), Some(others));
+        assert!(app.status.is_some(), "it says so");
+        assert_eq!(app.open.as_ref().unwrap().loading, Some(Page::Latest));
+    }
+
+    #[test]
+    fn a_topic_described_while_a_jump_loads_reads_none_unseen_when_it_fails() {
+        // Refused, or without the message.
+        for answer in [None, Some(Vec::new())] {
+            let (mut app, place) = just_opened("described-while-jumping");
+            let place = (place.0, Some(Topic::Forum(5)));
+            let mut open = OpenChat::new(place.0);
+            open.topic = Some(5);
+            app.show_messages(open);
+            app.on_history(place, Page::Latest, page_of(place.0, 51..=100));
+            app.jump_to_message(Pane::Chat, 5);
+            let mut forum = Forum::new(place.0);
+            forum.page_to_ask(1);
+            let described = ForumTopic {
+                last_read_inbox_message_id: 10,
+                ..topic(5, "Rust", 9, 20)
+            };
+            forum.add_page(1, Some(&topics_page(vec![described], 1)));
+            app.forum = Some(forum);
+            app.topic_known();
+            app.on_history(place, Page::Around(5), answer);
+            app.mark_seen();
+            let open = app.open.as_ref().unwrap();
+            assert_eq!((open.seen, open.loading), (0, Some(Page::Around(10))));
+        }
+    }
+
+    /// A chat just opened with a jump to message 400, on its way, five
+    /// messages after 300 unread as TDLib counts them meanwhile: a private
+    /// chat, or a topic it hadn't described yet.
+    fn jumping_with_unread(tag: &str, in_topic: bool) -> App {
+        let mut app = test_app(tag);
+        app.focus = Focus::Messages;
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let mut open = OpenChat::new(chat_id);
+        open.topic = in_topic.then_some(5);
+        app.open = Some(open);
+        app.forum = in_topic.then(|| Forum::new(chat_id));
+        app.jump_to_message(Pane::Chat, 400);
+        if in_topic {
+            let forum = app.forum.as_mut().unwrap();
+            forum.page_to_ask(1);
+            let described = ForumTopic {
+                last_read_inbox_message_id: 300,
+                ..topic(5, "Rust", 9, 5)
+            };
+            forum.add_page(1, Some(&topics_page(vec![described], 1)));
+            app.topic_known();
+        } else {
+            app.chats.set_unread(chat_id, 5);
+            app.chats.set_read_inbox(chat_id, 300);
+        }
+        assert_eq!(
+            app.open.as_ref().unwrap().loading,
+            Some(Page::Around(400)),
+            "the jump goes first"
+        );
+        app
+    }
+
+    #[test]
+    fn a_topic_described_late_whose_unread_page_is_refused_reads_none_unseen() {
+        // The newest page reaches back to the first unread one, or not.
+        for read in [80, 10] {
+            let (mut app, place) = just_opened("described-late-refused");
+            let place = (place.0, Some(Topic::Forum(5)));
+            let mut open = OpenChat::new(place.0);
+            open.topic = Some(5);
+            app.show_messages(open);
+            let mut forum = Forum::new(place.0);
+            forum.page_to_ask(1);
+            app.on_history(place, Page::Latest, page_of(place.0, 51..=100));
+            let described = ForumTopic {
+                last_read_inbox_message_id: read,
+                ..topic(5, "Rust", 9, 20)
+            };
+            forum.add_page(1, Some(&topics_page(vec![described], 1)));
+            app.forum = Some(forum);
+            app.topic_known();
+            app.on_history(place, Page::Around(read), None);
+            for _ in 0..60 {
+                app.move_message_cursor(Pane::Chat, 1);
+            }
+            app.mark_seen();
+            let open = app.open.as_ref().unwrap();
+            assert_eq!((open.loading, open.seen), (None, 0));
+            // Asked for again as the next one comes.
+            let mut message = tdlib_text(place.0, 101, "just came");
+            message.topic_id = Some(tdlib_rs::enums::MessageTopic::Forum(
+                tdlib_rs::types::MessageTopicForum { forum_topic_id: 5 },
+            ));
+            app.on_update(Update::NewMessage(tdlib_rs::types::UpdateNewMessage {
+                message,
+            }));
+            let page = page_of(place.0, read - 5..=read + 20);
+            app.on_history(place, Page::Around(read), page);
+            let open = app.open.as_ref().unwrap();
+            assert_eq!((open.selected, open.seen), (Some(read + 1), 0));
+        }
+    }
+
+    #[test]
+    fn a_jump_that_fails_reads_no_unread_message_unseen() {
+        for (in_topic, answer) in [(false, None), (false, Some(vec![])), (true, None)] {
+            let mut app = jumping_with_unread("jump-failed-unread", in_topic);
+            let place = app.open.as_ref().unwrap().destination();
+            app.on_history(place, Page::Around(400), answer.clone());
+            let which = (in_topic, answer);
+            let open = app.open.as_ref().unwrap();
+            assert_eq!(open.loading, Some(Page::Around(300)), "{which:?}");
+            let unread = (290..=340).map(|id| tdlib_text(place.0, id, "filler"));
+            app.on_history(place, Page::Around(300), Some(unread.collect()));
+            app.mark_seen();
+            let open = app.open.as_ref().unwrap();
+            assert_eq!(open.seen, 0, "{which:?}");
+            assert_eq!(open.selected, Some(301), "{which:?}");
+            // As it is once the cursor gets to the newest.
+            let open = app.open.as_mut().unwrap();
+            (open.selected, open.at_newest) = (None, true);
+            app.mark_seen();
+            assert_eq!(app.open.as_ref().unwrap().seen, 340, "{which:?}");
+        }
+
+        // Refused there too, it isn't asked over again.
+        let mut app = jumping_with_unread("jump-failed-twice", true);
+        let place = app.open.as_ref().unwrap().destination();
+        app.on_history(place, Page::Around(400), None);
+        app.on_history(place, Page::Around(300), None);
+        assert_eq!(app.open.as_ref().unwrap().loading, None);
+    }
+
+    #[test]
+    fn a_jump_to_the_deleted_message_you_read_to_opens_at_the_unread_ones() {
+        let mut app = jumping_with_unread("jump-read-to", true);
+        let place = app.open.as_ref().unwrap().destination();
+        app.jump_to_message(Pane::Chat, 300);
+        let page = (301..=340).chain(260..=290);
+        let page = page.map(|id| tdlib_text(place.0, id, "filler")).collect();
+        app.on_history(place, Page::Around(300), Some(page));
+        app.mark_seen();
+        let open = app.open.as_ref().unwrap();
+        assert_eq!((open.selected, open.seen), (Some(301), 0));
+    }
+
+    #[test]
+    fn a_message_that_comes_while_a_jump_loads_isnt_left_alone_in_the_chat() {
+        let mut app = gone_to("jump-arrival", 30, "Landing in Tokyo at nine");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.open = Some(OpenChat::new(chat_id));
+        app.jump_to_message(Pane::Chat, 400);
+        let arrived = tdlib_text(chat_id, 2000, "hello");
+        app.on_tg(TgEvent::Update(Box::new(Update::NewMessage(
+            tdlib_rs::types::UpdateNewMessage { message: arrived },
+        ))));
+        app.on_history((chat_id, None), Page::Around(400), None);
+        let open = app.open.as_ref().unwrap();
+        assert!(open.messages.is_empty());
+        assert!(open.loading.is_some(), "its first page comes instead");
+    }
+
+    /// Message `id`, someone else's, comes in the chat `app` has open.
+    fn comes(app: &mut App, id: i64) {
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let message = tdlib_text(chat_id, id, "just came");
+        app.on_update(Update::NewMessage(tdlib_rs::types::UpdateNewMessage {
+            message,
+        }));
+    }
+
+    #[test]
+    fn a_message_a_page_is_too_old_to_have_is_loaded_before_anything_is_read() {
+        // After a jump that failed, and opening where nothing was read yet.
+        for jumped in [true, false] {
+            let mut app = test_app("missed-by-a-page");
+            app.focus = Focus::Messages;
+            let chat_id = app.open.as_ref().unwrap().chat_id;
+            app.chats.set_unread(chat_id, 0);
+            app.chats.set_read_inbox(chat_id, 1060);
+            let mut open = OpenChat::new(chat_id);
+            if !jumped {
+                open.open_at_unread(0);
+                open.loading = Some(Page::Latest);
+            }
+            app.open = Some(open);
+            let place = (chat_id, None);
+            if jumped {
+                app.jump_to_message(Pane::Chat, 400);
+                app.on_history(place, Page::Around(400), None);
+            }
+            assert_eq!(app.open.as_ref().unwrap().loading, Some(Page::Latest));
+            comes(&mut app, 2000);
+            let page = (1001..=1060).map(|id| tdlib_text(chat_id, id, "filler"));
+            app.on_history(place, Page::Latest, Some(page.collect()));
+            // The cursor was taken to the newest one loaded.
+            let open = app.open.as_mut().unwrap();
+            (open.selected, open.unread_after) = (None, None);
+            comes(&mut app, 2001);
+            app.mark_seen();
+            let open = app.open.as_ref().unwrap();
+            assert_eq!(open.seen, 0, "2000 isn't on screen, jumped: {jumped}");
+            assert_eq!(open.loading, Some(Page::Newer(1060)));
+
+            // Refused, what comes next has it asked for again.
+            app.on_history(place, Page::Newer(1060), None);
+            comes(&mut app, 2001);
+            let open = app.open.as_ref().unwrap();
+            assert_eq!(open.loading, Some(Page::Newer(1060)));
+
+            let page = [2000, 2001].map(|id| tdlib_text(chat_id, id, "just came"));
+            app.on_history(place, Page::Newer(1060), Some(page.into()));
+            let open = app.open.as_ref().unwrap();
+            assert_eq!(open.loading, Some(Page::Newer(2001)), "are there more?");
+            app.on_history(place, Page::Newer(2001), Some(Vec::new()));
+            app.mark_seen();
+            let open = app.open.as_ref().unwrap();
+            assert!(open.messages.contains_key(&2000));
+            assert_eq!((open.at_newest, open.seen), (true, 2001));
+        }
+    }
+
+    /// The messages chat `chat_id` has with ids in `ids`, as TDLib gives them.
+    fn page_of(
+        chat_id: i64,
+        ids: std::ops::RangeInclusive<i64>,
+    ) -> Option<Vec<tdlib_rs::types::Message>> {
+        Some(ids.map(|id| tdlib_text(chat_id, id, "filler")).collect())
+    }
+
+    /// A chat with none unread, just opened, its first page on its way.
+    fn just_opened(tag: &str) -> (App, (i64, Option<Topic>)) {
+        let mut app = test_app(tag);
+        app.focus = Focus::Messages;
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.chats.set_unread(chat_id, 0);
+        app.show_messages(OpenChat::new(chat_id));
+        assert_eq!(app.open.as_ref().unwrap().loading, Some(Page::Latest));
+        (app, (chat_id, None))
+    }
+
+    /// A chat with messages 1 to 60 loaded, the cursor on 50, which answers
+    /// 20, "Landing in Tokyo at nine", yours if `mine`. Animations are on.
+    fn answering_far_up(tag: &str, mine: bool) -> App {
+        let (mut app, place) = just_opened(tag);
+        app.settings.animations = true;
+        app.motion = Default::default();
+        let mut page = page_of(place.0, 1..=60).unwrap();
+        page[19] = tdlib_text(place.0, 20, "Landing in Tokyo at nine");
+        page[19].is_outgoing = mine;
+        page[49] = answer(place.0, 50, 20, "at last");
+        app.on_history(place, Page::Latest, Some(page));
+        app.open.as_mut().unwrap().selected = Some(50);
+        screen(&mut app);
+        app
+    }
+
+    /// "Tokyo" far down a text taller than the pane.
+    fn tall_tokyo(above: usize) -> String {
+        format!("{}Tokyo{}", "above\n".repeat(above), "\nbelow".repeat(70))
+    }
+
+    /// A spoiler over `range`.
+    fn spoiler(range: std::ops::Range<usize>) -> crate::messages::Styled {
+        crate::messages::Styled {
+            range,
+            format: crate::messages::Format {
+                spoiler: true,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn a_message_taller_than_the_pane_shows_the_first_match_in_plain_sight() {
+        let mut app = gone_to("lands-tall", 30, &format!("tokyo\n{}", tall_tokyo(70)));
+        let open = app.open.as_mut().unwrap();
+        // The view would tell what it hides.
+        open.messages.get_mut(&1030).unwrap().styles = vec![spoiler(0..5)];
+        let (at, height) = tokyo_row(&mut app);
+        assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+        app.open.as_mut().unwrap().reveal_spoilers(1030);
+        assert_eq!(tokyo_row(&mut app).0, at, "shown, it leaves the view there");
+
+        // With none, it's shown from its top.
+        let text = format!("First{}", "\nbelow".repeat(90));
+        let mut app = gone_to("lands-tall-top", 30, &text);
+        let (rows, _) = history_and_lit(&mut app);
+        let first = rows.iter().position(|r| r.contains("First"));
+        assert!(first.is_some_and(|at| at <= 2), "{rows:#?}");
+    }
+
+    #[test]
+    fn a_tall_message_edited_keeps_its_match_in_the_middle() {
+        let mut app = gone_to("lands-edited", 30, &tall_tokyo(70));
+        let (at, _) = tokyo_row(&mut app);
+        for above in [120, 40] {
+            let open = app.open.as_mut().unwrap();
+            let edited = tdlib_text(open.chat_id, 1030, &tall_tokyo(above));
+            open.set_content(1030, &edited.content);
+            assert_eq!(tokyo_row(&mut app).0, at, "{above} above");
+        }
+    }
+
+    #[test]
+    fn a_match_in_a_tall_caption_is_found_under_its_photo_or_its_album() {
+        for album in [0, 7] {
+            let mut app = gone_to("lands-caption", 30, &tall_tokyo(70));
+            let open = app.open.as_mut().unwrap();
+            // The caption goes under the album's last photo.
+            for id in 1030..=1030 + i64::from(album != 0) {
+                let msg = open.messages.get_mut(&id).unwrap();
+                msg.album = album;
+                msg.preview = Some(crate::messages::Preview {
+                    file_id: id as i32,
+                    width: 800,
+                    height: 600,
+                    thumbnail: None,
+                    look: crate::messages::Look::Photo,
+                });
+                if id != 1030 {
+                    msg.text.clear();
+                    msg.source_text.clear();
+                }
+            }
+            let (at, height) = tokyo_row(&mut app);
+            assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+        }
+    }
+
+    #[test]
+    fn nothing_glows_with_animations_off_or_where_the_bubble_is_the_background() {
+        let moves = |mine: bool, change: fn(&mut App)| {
+            let mut app = answering_far_up("lands-still", mine);
+            change(&mut app);
+            app.land(Pane::Chat, 20, Light::Bubble(String::new()));
+            screen(&mut app);
+            app.next_frame(Instant::now()).is_some()
+        };
+        assert!(moves(true, |_| {}) && moves(false, |_| {}));
+        assert!(!moves(true, |app| app.settings.animations = false));
+        let own_flat: fn(&mut App) = |app| app.colors.own_bubble = app.colors.bg;
+        assert!(!moves(true, own_flat) && moves(false, own_flat));
+    }
+
+    #[test]
+    fn what_has_no_bubble_does_not_glow() {
+        use ratatui_image::picker::ProtocolType;
+        let lands = |look: Option<crate::messages::Look>, protocol: ProtocolType| {
+            let mut app = answering_far_up("lands-bare", false);
+            let mut picker = Picker::halfblocks();
+            picker.set_protocol_type(protocol);
+            app.images = Images::new(picker, unbounded_channel().0);
+            let open = app.open.as_mut().unwrap();
+            let msg = open.messages.get_mut(&20).unwrap();
+            match look {
+                Some(look) => {
+                    msg.preview = Some(crate::messages::Preview {
+                        file_id: 1,
+                        width: 512,
+                        height: 512,
+                        thumbnail: None,
+                        look,
+                    })
+                }
+                None => msg.service = Some(crate::service::Service::Did("joined".into())),
+            }
+            app.land(Pane::Chat, 20, Light::Bubble(String::new()));
+            screen(&mut app);
+            app.next_frame(Instant::now()).is_some()
+        };
+        use crate::messages::Look;
+        assert!(!lands(None, ProtocolType::Kitty), "a service message");
+        assert!(!lands(Some(Look::Sticker), ProtocolType::Halfblocks));
+        assert!(!lands(Some(Look::Emoji), ProtocolType::Kitty));
+        assert!(lands(Some(Look::Emoji), ProtocolType::Halfblocks), "text");
+        assert!(lands(Some(Look::Photo), ProtocolType::Kitty));
+
+        // Nor as it comes in.
+        use tdlib_rs::{enums::MessageContent, enums::StickerFormat, types};
+        let arrives = |content: MessageContent, protocol: ProtocolType| {
+            let mut app = answering_far_up("comes-bare", false);
+            let mut picker = Picker::halfblocks();
+            picker.set_protocol_type(protocol);
+            app.images = Images::new(picker, unbounded_channel().0);
+            app.open.as_mut().unwrap().selected = None;
+            screen(&mut app);
+            let mut message = tdlib_text(app.open.as_ref().unwrap().chat_id, 61, "");
+            message.content = content;
+            app.on_update(Update::NewMessage(types::UpdateNewMessage { message }));
+            assert!(app.open.as_ref().unwrap().messages.contains_key(&61));
+            app.next_frame(Instant::now()).is_some()
+        };
+        let title = MessageContent::MessageChatChangeTitle(types::MessageChatChangeTitle {
+            title: "Rust news".into(),
+        });
+        assert!(!arrives(title, ProtocolType::Kitty));
+        let sticker = crate::messages::tests::sticker(StickerFormat::Webp, None);
+        assert!(!arrives(sticker.clone(), ProtocolType::Halfblocks));
+        let MessageContent::MessageSticker(thumbs_up) = sticker else {
+            unreachable!();
+        };
+        let emoji = MessageContent::MessageAnimatedEmoji(types::MessageAnimatedEmoji {
+            animated_emoji: types::AnimatedEmoji {
+                sticker: Some(thumbs_up.sticker),
+                sticker_width: 512,
+                sticker_height: 512,
+                fitzpatrick_type: 0,
+                sound: None,
+            },
+            emoji: "👍".into(),
+        });
+        assert!(!arrives(emoji.clone(), ProtocolType::Kitty));
+        assert!(arrives(emoji, ProtocolType::Halfblocks), "text");
+    }
+
+    #[test]
+    fn what_a_search_lights_no_word_in_glows() {
+        // A row of the media browser: its word is what a tall one shows.
+        let mut app = answering_far_up("lands-media", false);
+        let open = app.open.as_mut().unwrap();
+        let tall = tdlib_text(open.chat_id, 20, &tall_tokyo(70));
+        open.messages.insert(20, tall.into());
+        let query = "has:photo tokyo";
+        let ask = crate::search::parse(query).unwrap();
+        let mut menu = crate::search::MediaMenu::new(query.into(), ask);
+        menu.rows = vec![crate::search::MediaRow {
+            id: 20,
+            label: "Photo".into(),
+            sender: Sender::User(7),
+            outgoing: false,
+            date: 0,
+            file_id: None,
+            downloaded: false,
+            preview: None,
+            round: false,
+        }];
+        menu.done = true;
+        app.media_menu = Some(menu);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_ne!(behind_tokyo(&mut app), app.colors.other_bubble, "glowing");
+        let (at, height) = tokyo_row(&mut app);
+        assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+
+        // `/` with nothing but filters.
+        let mut app = answering_far_up("lands-filter", false);
+        let ask = crate::search::parse("from:me").unwrap();
+        let mut search = MessageSearch::new("from:me".into(), ask);
+        (search.results, search.loading, search.done) = (vec![20], false, true);
+        app.open.as_mut().unwrap().search = Some(search);
+        app.go_to_match(0);
+        assert_ne!(behind_tokyo(&mut app), app.colors.other_bubble, "glowing");
+    }
+
+    /// The background behind "Tokyo" in the history.
+    fn behind_tokyo(app: &mut App) -> Color {
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|f| ui::draw(f, app)).unwrap();
+        let (buf, pane) = (terminal.backend().buffer(), app.mouse.history);
+        let cells =
+            (pane.y..pane.bottom()).flat_map(|y| (pane.x..pane.right()).map(move |x| (x, y)));
+        let starts = |&(x, y): &(u16, u16)| {
+            let word = (0..5).map(|i| buf.cell((x + i, y)).map_or("", |c| c.symbol()));
+            word.collect::<String>() == "Tokyo"
+        };
+        buf[cells.into_iter().find(starts).unwrap()].bg
+    }
+
+    #[test]
+    fn a_reply_and_a_pin_go_to_the_middle_and_their_bubble_glows() {
+        for mine in [false, true] {
+            for pin in [false, true] {
+                let mut app = answering_far_up("lands-glowing", mine);
+                let own = match mine {
+                    true => app.colors.own_bubble,
+                    false => app.colors.other_bubble,
+                };
+                if pin {
+                    let open = app.open.as_mut().unwrap();
+                    // Not "Tokyo" in the bar at the top too.
+                    open.pinned = vec![crate::pins::Pinned::new(20, &open.messages[&19])];
+                }
+                press(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
+                press(
+                    &mut app,
+                    KeyCode::Char(if pin { 'p' } else { 'd' }),
+                    KeyModifiers::NONE,
+                );
+                if pin {
+                    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+                }
+                assert_eq!(app.open.as_ref().unwrap().selected, Some(20));
+                assert_ne!(behind_tokyo(&mut app), own, "glowing");
+                assert!(app.next_frame(Instant::now()).is_some());
+                let (at, height) = tokyo_row(&mut app);
+                assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+
+                std::thread::sleep(motion::GLOW + motion::FRAME);
+                assert_eq!(behind_tokyo(&mut app), own, "over, and not again");
+                assert_eq!(tokyo_row(&mut app).0, at, "and stays there");
+            }
+        }
+    }
+
+    #[test]
+    fn a_match_goes_to_the_middle_lit_as_before_and_nothing_glows() {
+        let mut app = answering_far_up("lands-match", false);
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        for c in "tokyo".chars() {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let search = app.open.as_mut().unwrap().search.as_mut().unwrap();
+        (search.results, search.loading, search.done) = (vec![20], false, true);
+        app.go_to_match(0);
+        assert_eq!(behind_tokyo(&mut app), app.colors.search);
+        assert!(app.next_frame(Instant::now()).is_none(), "nothing moves");
+        let (at, height) = tokyo_row(&mut app);
+        assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+
+        // Far down a message taller than the pane, the word is what's there.
+        let tall = format!("{}Tokyo{}", "above\n".repeat(70), "\nbelow".repeat(70));
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let open = app.open.as_mut().unwrap();
+        open.messages
+            .insert(20, tdlib_text(chat_id, 20, &tall).into());
+        app.go_to_match(0);
+        let (at, height) = tokyo_row(&mut app);
+        assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+    }
+
+    #[test]
+    fn a_comment_gone_to_glows_until_its_done() {
+        let mut app = test_app("comment-glows");
+        app.settings.animations = true;
+        open_comments_of_first(
+            &mut app,
+            vec![
+                tdlib_text(-500, 20, "Landing"),
+                comment_to(21, 20, "at last"),
+            ],
+        );
+        app.comments.as_mut().unwrap().open.selected = Some(21);
+        screen(&mut app);
+        app.motion = Default::default();
+        press(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+        assert_eq!(app.comments.as_ref().unwrap().open.selected, Some(20));
+        screen(&mut app);
+        let now = Instant::now();
+        assert!(app.next_frame(now).is_some(), "drawn as it fades");
+        assert_eq!(app.motion.glowing(-500, now).len(), 1);
+    }
+
+    #[test]
+    fn g_reads_nothing_until_the_newest_messages_are_loaded() {
+        // Its page put together before a message that came, or refused.
+        for refused in [false, true] {
+            let (mut app, place) = just_opened("g-missed");
+            app.jump_to_message(Pane::Chat, 400);
+            app.on_history(place, Page::Around(400), page_of(place.0, 380..=440));
+            comes(&mut app, 2000);
+            press(&mut app, KeyCode::Char('G'), KeyModifiers::SHIFT);
+            comes(&mut app, 2001);
+            app.mark_seen();
+            assert_eq!(app.open.as_ref().unwrap().seen, 0, "on its way");
+            if refused {
+                app.on_history(place, Page::Latest, None);
+                comes(&mut app, 2002);
+                let open = app.open.as_ref().unwrap();
+                assert_eq!(open.loading, Some(Page::Latest));
+            } else {
+                app.on_history(place, Page::Latest, page_of(place.0, 1001..=1060));
+                let open = app.open.as_ref().unwrap();
+                assert_eq!(open.loading, Some(Page::Newer(1060)));
+            }
+            app.mark_seen();
+            assert_eq!(app.open.as_ref().unwrap().seen, 0, "refused: {refused}");
+        }
+
+        // With its page here, the newest is read.
+        let (mut app, place) = just_opened("g-reads");
+        app.jump_to_message(Pane::Chat, 400);
+        app.on_history(place, Page::Around(400), page_of(place.0, 380..=440));
+        press(&mut app, KeyCode::Char('G'), KeyModifiers::SHIFT);
+        app.on_history(place, Page::Latest, page_of(place.0, 1001..=1060));
+        app.mark_seen();
+        assert_eq!(app.open.as_ref().unwrap().seen, 1060);
+    }
+
+    #[test]
+    fn a_page_that_replaces_a_message_that_came_does_not_forget_it() {
+        let (mut app, place) = just_opened("around-missed");
+        app.on_history(place, Page::Latest, page_of(place.0, 1001..=1060));
+        let last = tdlib_text(place.0, 1060, "filler");
+        app.chats.set_last_message(place.0, Some(&last), &[]);
+        app.jump_to_message(Pane::Chat, 990);
+        comes(&mut app, 2000);
+        app.on_history(place, Page::Around(990), page_of(place.0, 970..=1060));
+        let open = app.open.as_ref().unwrap();
+        assert!(!open.at_newest, "2000 is to come");
+        assert_eq!(open.loading, Some(Page::Newer(1060)));
+    }
+
+    #[test]
+    fn what_comes_before_a_chats_first_page_isnt_left_alone_by_a_jump() {
+        for by_gu in [false, true] {
+            let (mut app, place) = just_opened("jump-before-page");
+            comes(&mut app, 2000);
+            let target = if by_gu {
+                app.open.as_mut().unwrap().unread_line = Some(1500);
+                app.go_to_unread();
+                1500
+            } else {
+                app.jump_to_message(Pane::Chat, 400);
+                400
+            };
+            app.on_history(place, Page::Around(target), None);
+            let open = app.open.as_ref().unwrap();
+            assert!(open.messages.is_empty(), "gu: {by_gu}");
+            assert_eq!((open.at_newest, open.missed), (false, 2000));
+        }
+    }
+
+    #[test]
+    fn an_empty_newest_page_from_before_a_message_came_is_asked_for_again() {
+        let (mut app, place) = just_opened("empty-missed");
+        app.jump_to_message(Pane::Chat, 400);
+        app.on_history(place, Page::Around(400), None);
+        comes(&mut app, 2000);
+        app.on_history(place, Page::Latest, Some(Vec::new()));
+        assert_eq!(app.open.as_ref().unwrap().loading, Some(Page::Latest));
+        app.on_history(place, Page::Latest, page_of(place.0, 2000..=2000));
+        let open = app.open.as_ref().unwrap();
+        assert!(open.at_newest && open.messages.contains_key(&2000));
+    }
+
+    #[test]
+    fn what_came_while_an_older_page_made_up_for_a_refused_one_loads_after_it() {
+        for came in [true, false] {
+            let (mut app, place) = just_opened("came-while-older");
+            app.jump_to_message(Pane::Chat, 97);
+            app.on_history(place, Page::Around(97), page_of(place.0, 95..=140));
+            app.jump_to_newest(Pane::Chat);
+            comes(&mut app, 400);
+            app.on_history(place, Page::Latest, page_of(place.0, 341..=350));
+            app.on_history(place, Page::Newer(350), None);
+            let loading = |app: &App| app.open.as_ref().unwrap().loading;
+            assert_eq!(loading(&app), Some(Page::Older(341)));
+            if came {
+                comes(&mut app, 401);
+            }
+            app.on_history(place, Page::Older(341), page_of(place.0, 301..=340));
+            assert_eq!(loading(&app), came.then_some(Page::Newer(350)));
+        }
+    }
+
+    #[test]
+    fn what_just_came_is_unread_before_tdlib_counts_it() {
+        let unread_from = |app: &App| app.read_with_unread_after(app.open.as_ref().unwrap());
+        let in_old_history = |tag| {
+            let (mut app, place) = just_opened(tag);
+            app.chats.set_read_inbox(place.0, 350);
+            app.jump_to_message(Pane::Chat, 97);
+            app.on_history(place, Page::Around(97), page_of(place.0, 95..=140));
+            assert_eq!(unread_from(&app), None);
+            comes(&mut app, 351);
+            (app, place)
+        };
+        let (mut app, place) = in_old_history("came-uncounted");
+        assert_eq!(unread_from(&app), Some(350));
+        // Yours, from another device, isn't.
+        app.on_tg(deleted(place.0, vec![351]));
+        let mut yours = tdlib_text(place.0, 352, "from my phone");
+        yours.is_outgoing = true;
+        app.on_update(Update::NewMessage(tdlib_rs::types::UpdateNewMessage {
+            message: yours,
+        }));
+        assert_eq!(unread_from(&app), None);
+        comes(&mut app, 351);
+        // Seen here, before TDLib says it's read.
+        app.open.as_mut().unwrap().seen = 351;
+        assert_eq!(unread_from(&app), None);
+
+        // TDLib's count has them all.
+        let (mut app, place) = in_old_history("came-counted");
+        let counted = tdlib_rs::types::UpdateChatReadInbox {
+            chat_id: place.0,
+            last_read_inbox_message_id: 350,
+            unread_count: 0,
+        };
+        app.on_update(Update::ChatReadInbox(counted));
+        assert_eq!(unread_from(&app), None);
+
+        // Shown under a jump on its way, unwatched, then dropped by Ctrl-o.
+        let (mut app, place) = just_opened("came-shown");
+        app.chats.set_read_inbox(place.0, 350);
+        app.on_history(place, Page::Latest, page_of(place.0, 301..=350));
+        let here = app.here().unwrap();
+        app.jumps.leave(here);
+        app.jump_to_message(Pane::Chat, 97);
+        for id in 351..=390 {
+            comes(&mut app, id);
+        }
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        app.on_history(place, Page::Latest, page_of(place.0, 388..=390));
+        app.mark_seen();
+        let open = app.open.as_ref().unwrap();
+        assert_eq!((open.loading, open.seen), (Some(Page::Around(350)), 0));
+
+        // Deleted since.
+        let (mut app, place) = in_old_history("came-deleted");
+        app.on_tg(deleted(place.0, vec![351]));
+        assert_eq!(unread_from(&app), None);
+
+        // A group opened from a link, that you're not in, counts none.
+        let (mut app, place) = in_old_history("came-not-joined");
+        app.chats.set_read_inbox(place.0, 0);
+        assert_eq!(unread_from(&app), None);
+
+        // Read elsewhere.
+        let (mut app, place) = in_old_history("came-read-elsewhere");
+        app.chats.set_read_inbox(place.0, 351);
+        assert_eq!(unread_from(&app), None);
+
+        // What you forward to Saved Messages comes as someone else's.
+        let (mut app, place) = in_old_history("came-saved");
+        app.chats.set_my_id(place.0);
+        assert_eq!(unread_from(&app), None);
+
+        // A topic counts its own at once, so none is unread here once the
+        // whole forum was read elsewhere.
+        let (mut app, place) = in_old_history("came-topic");
+        app.open.as_mut().unwrap().topic = Some(5);
+        for (unread, from) in [(0, None), (1, Some(10))] {
+            let mut forum = Forum::new(place.0);
+            forum.page_to_ask(1);
+            let described = ForumTopic {
+                last_read_inbox_message_id: 10,
+                ..topic(5, "Rust", 9, unread)
+            };
+            forum.add_page(1, Some(&topics_page(vec![described], 1)));
+            app.forum = Some(forum);
+            assert_eq!(unread_from(&app), from);
+        }
+    }
+
+    #[test]
+    fn an_events_whole_sentence_is_tuigrams_own_words() {
+        let mut message = tdlib_text(1, 9, "");
+        message.content = tdlib_rs::enums::MessageContent::MessageChatChangeTitle(
+            tdlib_rs::types::MessageChatChangeTitle {
+                title: "Rust news".into(),
+            },
+        );
+        let msg = crate::messages::Msg::from(message);
+        assert!(msg.text.contains("Rust news"));
+        assert_eq!(msg.label, msg.text.len());
+    }
+
+    #[test]
+    fn a_jump_refused_while_newer_messages_loaded_has_them_loaded_again() {
+        let (mut app, place) = just_opened("jump-over-newer");
+        app.on_history(place, Page::Latest, page_of(place.0, 1001..=1060));
+        let open = app.open.as_mut().unwrap();
+        (open.at_newest, open.loading) = (false, Some(Page::Newer(1060)));
+        app.jump_to_message(Pane::Chat, 500);
+        app.on_history(place, Page::Around(500), None);
+        let loading = |app: &App| app.open.as_ref().unwrap().loading;
+        assert_eq!(loading(&app), Some(Page::Newer(1060)));
+        app.on_history(place, Page::Newer(1060), None);
+        assert_eq!(loading(&app), None, "not over and over");
+    }
+
+    /// Your message `id`, sent or still sending.
+    fn yours(chat_id: i64, id: i64, sending: bool) -> tdlib_rs::types::Message {
+        use tdlib_rs::{enums, types};
+        types::Message {
+            is_outgoing: true,
+            sending_state: sending.then(|| enums::MessageSendingState::Pending(Default::default())),
+            ..tdlib_text(chat_id, id, "from me")
+        }
+    }
+
+    #[test]
+    fn a_message_sent_from_old_history_shows_though_the_pages_leave_it_out() {
+        use tdlib_rs::types;
+        let sent = |app: &mut App, chat_id| {
+            app.on_update(Update::MessageSendSucceeded(
+                types::UpdateMessageSendSucceeded {
+                    message: yours(chat_id, 1070, false),
+                    old_message_id: 1061,
+                },
+            ));
+        };
+        for sent_first in [false, true] {
+            let (mut app, place) = just_opened("sent-from-old");
+            app.jump_to_message(Pane::Chat, 400);
+            app.on_history(place, Page::Around(400), page_of(place.0, 380..=440));
+            app.jump_to_newest(Pane::Chat);
+            app.on_update(Update::NewMessage(types::UpdateNewMessage {
+                message: yours(place.0, 1061, true),
+            }));
+            comes(&mut app, 1065);
+            if sent_first {
+                sent(&mut app, place.0);
+            }
+            // From before yours was sent, as TDLib's of General are.
+            app.on_history(place, Page::Latest, page_of(place.0, 1001..=1060));
+            assert_eq!(
+                app.open.as_ref().unwrap().loading,
+                Some(Page::Newer(1060)),
+                "1065 is to come"
+            );
+            let mut rest = page_of(place.0, 1065..=1065).unwrap();
+            if sent_first {
+                rest.push(yours(place.0, 1070, false));
+            }
+            let last = rest.last().unwrap().id;
+            app.on_history(place, Page::Newer(1060), Some(rest));
+            app.on_history(place, Page::Newer(last), Some(Vec::new()));
+            let has = |app: &App, id| app.open.as_ref().unwrap().messages.contains_key(&id);
+            assert!(app.open.as_ref().unwrap().at_newest);
+            if !sent_first {
+                assert!(has(&app, 1061), "it's still sending");
+                sent(&mut app, place.0);
+            }
+            assert!(has(&app, 1070) && !has(&app, 1061), "{sent_first}");
+        }
+    }
+
+    #[test]
+    fn a_message_sent_while_the_newest_page_loads_is_loaded_with_them() {
+        use tdlib_rs::types;
+        let (mut app, place) = just_opened("sent-meanwhile");
+        app.jump_to_message(Pane::Chat, 400);
+        app.on_history(place, Page::Around(400), page_of(place.0, 380..=440));
+        app.jump_to_newest(Pane::Chat);
+        app.on_update(Update::NewMessage(types::UpdateNewMessage {
+            message: yours(place.0, 1061, true),
+        }));
+        comes(&mut app, 1065);
+        app.on_update(Update::MessageSendSucceeded(
+            types::UpdateMessageSendSucceeded {
+                message: yours(place.0, 1070, false),
+                old_message_id: 1061,
+            },
+        ));
+        app.on_history(place, Page::Latest, page_of(place.0, 1001..=1065));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(open.loading, Some(Page::Newer(1065)), "1070 isn't in it");
+    }
+
+    #[test]
+    fn an_old_message_still_sending_joins_only_once_its_part_of_the_chat_is_loaded() {
+        let (mut app, place) = just_opened("unsent-old");
+        app.jump_to_message(Pane::Chat, 400);
+        let mut old = page_of(place.0, 380..=440).unwrap();
+        old.retain(|m| m.id != 410);
+        old.push(yours(place.0, 410, true));
+        app.on_history(place, Page::Around(400), Some(old));
+        app.jump_to_newest(Pane::Chat);
+        app.on_history(place, Page::Latest, page_of(place.0, 1001..=1060));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(open.oldest_id(), Some(1001), "no gap");
+        assert!(open.at_newest);
+
+        app.load(Pane::Chat, Page::Older(1001));
+        app.on_history(place, Page::Older(1001), page_of(place.0, 401..=409));
+        let has = |app: &App, id| app.open.as_ref().unwrap().messages.contains_key(&id);
+        assert!(has(&app, 410));
+
+        // Sent at last while the newest messages show, it's one of them.
+        let open = app.open.as_mut().unwrap();
+        open.unload();
+        app.load(Pane::Chat, Page::Latest);
+        app.on_history(place, Page::Latest, page_of(place.0, 1001..=1060));
+        // Failed, it stays where it was.
+        is_refused(&mut app, 410, 411);
+        assert_eq!(app.open.as_ref().unwrap().oldest_id(), Some(1001));
+        is_sent(&mut app, 411, 1070);
+        assert!(has(&app, 1070));
+    }
+
+    /// Your message `old`, still sending in the chat open, is sent as `id`.
+    fn is_sent(app: &mut App, old: i64, id: i64) {
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.on_update(Update::MessageSendSucceeded(
+            tdlib_rs::types::UpdateMessageSendSucceeded {
+                message: yours(chat_id, id, false),
+                old_message_id: old,
+            },
+        ));
+    }
+
+    /// Whether the chat open has message `id` loaded.
+    fn loaded(app: &App, id: i64) -> bool {
+        app.open.as_ref().unwrap().messages.contains_key(&id)
+    }
+
+    /// Messages 1031 to 1091 loaded, yours 1061 among them still sending,
+    /// with newer ones than those in the chat.
+    fn sending_among_old(tag: &str) -> (App, (i64, Option<Topic>)) {
+        let (mut app, place) = just_opened(tag);
+        app.jump_to_message(Pane::Chat, 1040);
+        let mut page = page_of(place.0, 1031..=1091).unwrap();
+        page.retain(|m| m.id != 1061);
+        page.push(yours(place.0, 1061, true));
+        app.on_history(place, Page::Around(1040), Some(page));
+        app.open.as_mut().unwrap().loading = None;
+        (app, place)
+    }
+
+    #[test]
+    fn a_message_sent_past_those_loaded_does_not_get_the_ones_between_read_unseen() {
+        for on_its_way in [false, true] {
+            let (mut app, place) = sending_among_old("sent-past");
+            app.open.as_mut().unwrap().selected = Some(1061);
+            if on_its_way {
+                app.load(Pane::Chat, Page::Newer(1091));
+            }
+            is_sent(&mut app, 1061, 1300);
+            let open = app.open.as_ref().unwrap();
+            assert_eq!(open.newest_id(), Some(1091), "1092 to 1299 aren't loaded");
+            assert_eq!(open.selected, Some(1062), "next to where it was");
+            if !on_its_way {
+                app.load(Pane::Chat, Page::Newer(1091));
+            }
+            app.on_history(place, Page::Newer(1091), page_of(place.0, 1092..=1150));
+            assert!(!app.open.as_ref().unwrap().at_newest, "{on_its_way}");
+            app.open.as_mut().unwrap().loading = None;
+            app.load(Pane::Chat, Page::Newer(1150));
+            app.on_history(place, Page::Newer(1150), page_of(place.0, 1151..=1300));
+            assert!(loaded(&app, 1299) && loaded(&app, 1300));
+        }
+    }
+
+    #[test]
+    fn a_message_that_fails_under_an_id_past_those_loaded_waits_for_the_ones_between() {
+        // Right after its own, among those loaded, and at the chat's end.
+        for (id, stays) in [(1062, true), (1063, true), (1300, false)] {
+            let (mut app, place) = sending_among_old("fails-past");
+            // As TDLib counts: the one after it isn't a message of theirs.
+            app.open.as_mut().unwrap().messages.remove(&id);
+            is_refused(&mut app, 1061, id);
+            assert_eq!(loaded(&app, id), stays);
+            app.load(Pane::Chat, Page::Newer(1091));
+            app.on_history(place, Page::Newer(1091), page_of(place.0, 1092..=1150));
+            assert!(!app.open.as_ref().unwrap().at_newest, "{id}");
+        }
+    }
+
+    #[test]
+    fn enter_on_the_found_message_the_cursor_is_on_leaves_nothing_for_ctrl_o() {
+        let mut app = gone_to_found("found-again", 30, "tokyo");
+        let other = app.open.as_ref().unwrap().chat_id;
+        search_everywhere_for(&mut app, "tokyo");
+        let hit = tdlib_text(other, 1030, "tokyo");
+        app.on_tg(found_everywhere(&app, "tokyo", vec![hit]));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.open.as_ref().unwrap().selected, Some(1030));
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        assert_ne!(app.open.as_ref().unwrap().chat_id, other, "back at once");
+    }
+
+    #[test]
+    fn the_messages_found_everywhere_scroll_with_the_cursor() {
+        let mut app = test_app("found-scrolls");
+        let chat = app.open.as_ref().unwrap().chat_id;
+        search_everywhere_for(&mut app, "tokyo");
+        let hits = (10..40).map(|i| tdlib_text(chat, 900 + i, &format!("tokyo n{i}")));
+        app.on_tg(found_everywhere(&app, "tokyo", hits.collect()));
+        let rows = |app: &mut App| screen_sized(app, 120, 40);
+        let shows = |app: &mut App, row: &str| rows(app).iter().any(|r| r.contains(row));
+        assert!(shows(&mut app, "n10") && shows(&mut app, "n17"));
+        assert!(!shows(&mut app, "n18"));
+        for _ in 0..8 {
+            press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        }
+        assert!(!shows(&mut app, "n10") && shows(&mut app, "n11"));
+        let rows = rows(&mut app);
+        let at = rows.iter().position(|r| r.contains("n18")).unwrap();
+        assert!(rows[at].contains('▌'), "the cursor is on it: {}", rows[at]);
+    }
+
+    #[test]
+    fn an_unsent_message_before_all_others_of_a_chat_joins_them() {
+        let (mut app, place) = just_opened("unsent-first");
+        app.on_update(Update::NewMessage(tdlib_rs::types::UpdateNewMessage {
+            message: yours(place.0, 5, true),
+        }));
+        app.on_history(place, Page::Latest, page_of(place.0, 10..=12));
+        assert!(!loaded(&app, 5), "there may be some between");
+        app.on_history(place, Page::Older(10), Some(Vec::new()));
+        assert!(loaded(&app, 5));
+    }
+
+    #[test]
+    fn a_message_sent_before_the_first_page_lands_outlives_a_page_without_it() {
+        let (mut app, place) = just_opened("sent-before-page");
+        app.on_update(Update::NewMessage(tdlib_rs::types::UpdateNewMessage {
+            message: yours(place.0, 1061, true),
+        }));
+        let mut page = page_of(place.0, 1001..=1065).unwrap();
+        page.retain(|m| m.id != 1061);
+        app.on_history(place, Page::Latest, Some(page));
+        assert!(loaded(&app, 1061));
+        is_sent(&mut app, 1061, 1070);
+        assert!(loaded(&app, 1070) && !loaded(&app, 1061));
+    }
+
+    #[test]
+    fn a_message_sent_shows_only_in_its_topic_though_nothing_there_knew_of_it() {
+        use tdlib_rs::{enums, types};
+        let (mut app, place) = just_opened("sent-reopened");
+        let chat_id = place.0;
+        app.on_history(place, Page::Latest, page_of(chat_id, 1001..=1060));
+        app.forum = Some(Forum::new(chat_id));
+        app.open.as_mut().unwrap().topic = Some(crate::topics::GENERAL);
+        let in_topic = |id, topic: Option<i32>| types::Message {
+            topic_id: topic.map(|forum_topic_id| {
+                enums::MessageTopic::Forum(types::MessageTopicForum { forum_topic_id })
+            }),
+            ..yours(chat_id, id, false)
+        };
+        let sent = |message| {
+            Update::MessageSendSucceeded(types::UpdateMessageSendSucceeded {
+                message,
+                old_message_id: 900,
+            })
+        };
+        app.on_update(sent(in_topic(1070, Some(77))));
+        assert!(!loaded(&app, 1070), "another topic's");
+        let mut later = in_topic(1071, None);
+        later.scheduling_state = Some(enums::MessageSchedulingState::SendWhenOnline);
+        app.on_update(sent(later));
+        assert!(!loaded(&app, 1071), "it's only scheduled");
+        app.on_update(sent(in_topic(1072, None)));
+        assert!(loaded(&app, 1072));
+    }
+
+    /// Your message `old`, still sending in the chat open, fails as `id`.
+    fn is_refused(app: &mut App, old: i64, id: i64) {
+        use tdlib_rs::{enums, types};
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let failed = types::MessageSendingStateFailed {
+            error: Default::default(),
+            can_retry: true,
+            need_another_sender: false,
+            need_another_reply_quote: false,
+            need_drop_reply: false,
+            required_paid_message_star_count: 0,
+            retry_after: 0.0,
+        };
+        app.on_update(Update::MessageSendFailed(types::UpdateMessageSendFailed {
+            message: types::Message {
+                sending_state: Some(enums::MessageSendingState::Failed(failed)),
+                ..yours(chat_id, id, true)
+            },
+            old_message_id: old,
+            error: Default::default(),
+        }));
+    }
+
+    #[test]
+    fn a_reply_put_away_during_an_edit_follows_the_message_it_answers() {
+        let (mut app, _) = sending_among_old("stashed-reply");
+        let open = app.open.as_mut().unwrap();
+        open.editing = Some(crate::messages::Editing {
+            id: 1040,
+            snippet: String::new(),
+            original: String::new(),
+            editable: open.messages[&1040].editable,
+            draft: String::new(),
+            reply: Some(Replied::new(1061, &open.messages[&1061])),
+            attachments: Vec::new(),
+        });
+        is_sent(&mut app, 1061, 1070);
+        let open = app.open.as_mut().unwrap();
+        let answers = |o: &OpenChat| o.editing.as_ref().unwrap().reply.as_ref().map(|r| r.id);
+        assert_eq!(answers(open), Some(1070));
+        open.remove(&[1040]);
+        assert_eq!(answers(open), Some(1070), "another one deleted");
+        open.remove(&[1070]);
+        assert_eq!(answers(open), None);
+    }
+
+    #[test]
+    fn a_message_that_fails_keeps_its_place_and_the_cursor() {
+        let (mut app, place) = just_opened("fails-in-place");
+        app.jump_to_message(Pane::Chat, 1040);
+        let mut page = page_of(place.0, 1001..=1060).unwrap();
+        page.push(yours(place.0, 1061, true));
+        app.on_history(place, Page::Around(1040), Some(page));
+        app.open.as_mut().unwrap().selected = Some(1061);
+        is_refused(&mut app, 1061, 1062);
+        assert_eq!(app.open.as_ref().unwrap().selected, Some(1062));
+        assert!(loaded(&app, 1062) && !loaded(&app, 1061));
+    }
+
+    #[test]
+    fn a_failed_message_trimmed_as_others_come_is_there_again_further_up() {
+        let (mut app, place) = just_opened("unsent-trimmed");
+        let mut page = page_of(place.0, 1001..=1060).unwrap();
+        page.push(yours(place.0, 1061, true));
+        app.on_history(place, Page::Latest, Some(page));
+        app.open.as_mut().unwrap().loading = None;
+        for id in 2000..3100 {
+            comes(&mut app, id);
+        }
+        assert!(!loaded(&app, 1061), "only the newest stay");
+        let oldest = app.open.as_ref().unwrap().oldest_id().unwrap();
+        app.load(Pane::Chat, Page::Older(oldest));
+        app.on_history(place, Page::Older(oldest), page_of(place.0, 1001..=1060));
+        assert!(loaded(&app, 1061));
+    }
+
+    #[test]
+    fn a_message_sent_after_the_newest_page_was_refused_has_it_asked_for_again() {
+        let (mut app, place) = sending_among_old("sent-after-refused");
+        app.jump_to_newest(Pane::Chat);
+        app.on_history(place, Page::Latest, None);
+        assert_eq!(app.open.as_ref().unwrap().loading, None);
+        is_sent(&mut app, 1061, 1300);
+        assert_eq!(app.open.as_ref().unwrap().loading, Some(Page::Latest));
+    }
+
+    #[test]
+    fn a_comment_sent_after_the_newest_page_was_refused_has_it_asked_for_again() {
+        use tdlib_rs::{enums, types};
+        let mut app = test_app("comment-after-refused");
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 5, "hi")]);
+        let loading = |app: &App| app.comments.as_ref().unwrap().open.loading;
+        let sent = |app: &mut App, id| {
+            let message = types::Message {
+                topic_id: Some(enums::MessageTopic::Thread(types::MessageTopicThread {
+                    message_thread_id: 9,
+                })),
+                ..yours(-500, id, false)
+            };
+            app.on_update(Update::MessageSendSucceeded(
+                types::UpdateMessageSendSucceeded {
+                    message,
+                    old_message_id: 900,
+                },
+            ));
+        };
+        app.comments.as_mut().unwrap().open.loading = None;
+        sent(&mut app, 1070);
+        assert_eq!(loading(&app), None, "it shows the newest already");
+
+        let comments = &mut app.comments.as_mut().unwrap().open;
+        comments.unload();
+        sent(&mut app, 1071);
+        assert_eq!(loading(&app), Some(Page::Latest));
+    }
+
+    #[test]
+    fn nothing_is_asked_for_after_sending_in_an_empty_chat_already_loaded() {
+        let (mut app, place) = just_opened("send-in-empty");
+        app.on_history(place, Page::Latest, Some(Vec::new()));
+        let open = app.open.as_mut().unwrap();
+        (open.loading, open.all_loaded) = (None, true);
+        // Scheduled, it's in no history: the chat stays empty.
+        let mut later = yours(place.0, 1070, false);
+        later.scheduling_state = Some(tdlib_rs::enums::MessageSchedulingState::SendWhenOnline);
+        app.on_update(Update::MessageSendSucceeded(
+            tdlib_rs::types::UpdateMessageSendSucceeded {
+                message: later,
+                old_message_id: 900,
+            },
+        ));
+        assert_eq!(app.open.as_ref().unwrap().loading, None);
+    }
+
+    /// 2500 messages loaded up to the newest, yours 3400 still sending.
+    fn long_stretch(tag: &str) -> (App, (i64, Option<Topic>)) {
+        let (mut app, place) = just_opened(tag);
+        let mut page = page_of(place.0, 1001..=3500).unwrap();
+        page.retain(|m| m.id != 3400);
+        page.push(yours(place.0, 3400, true));
+        app.on_history(place, Page::Latest, Some(page));
+        app.open.as_mut().unwrap().loading = None;
+        (app, place)
+    }
+
+    #[test]
+    fn the_cursor_stays_on_a_message_that_fails_or_is_sent_among_very_many() {
+        for fails in [true, false] {
+            let (mut app, _) = long_stretch("cursor-among-many");
+            app.open.as_mut().unwrap().selected = Some(3400);
+            let id = if fails { 3401 } else { 3600 };
+            match fails {
+                true => is_refused(&mut app, 3400, id),
+                false => is_sent(&mut app, 3400, id),
+            }
+            assert_eq!(app.open.as_ref().unwrap().selected, Some(id), "{fails}");
+            assert!(loaded(&app, id));
+        }
+    }
+
+    #[test]
+    fn what_is_trimmed_past_the_cursor_is_loaded_again_with_yours_still_sending() {
+        let (mut app, place) = long_stretch("trimmed-past-cursor");
+        app.open.as_mut().unwrap().selected = Some(1500);
+        comes(&mut app, 3501);
+        let open = app.open.as_ref().unwrap();
+        assert_eq!((open.at_newest, open.missed), (false, 3501));
+        assert!(!loaded(&app, 3400));
+        app.jump_to_newest(Pane::Chat);
+        let mut page = page_of(place.0, 3300..=3501).unwrap();
+        page.retain(|m| m.id != 3400);
+        app.on_history(place, Page::Latest, Some(page));
+        assert!(app.open.as_ref().unwrap().at_newest && loaded(&app, 3400));
+    }
+
+    #[test]
+    fn a_message_that_fails_before_all_others_of_a_chat_stays_with_them() {
+        let (mut app, place) = just_opened("fails-first");
+        app.on_history(place, Page::Latest, page_of(place.0, 10..=12));
+        app.on_history(place, Page::Older(10), Some(Vec::new()));
+        // Not known here, as in General opened again.
+        is_refused(&mut app, 5, 6);
+        assert!(loaded(&app, 6));
+    }
+
+    #[test]
+    fn the_page_says_better_than_what_was_kept_how_a_message_is() {
+        let (mut app, place) = sending_among_old("unsent-page-wins");
+        app.jump_to_newest(Pane::Chat);
+        let mut page = page_of(place.0, 1001..=1091).unwrap();
+        page.retain(|m| m.id != 1061);
+        page.push(tdlib_rs::types::Message {
+            is_outgoing: true,
+            ..tdlib_text(place.0, 1061, "as TDLib has it")
+        });
+        app.on_history(place, Page::Latest, Some(page));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(open.messages[&1061].text, "as TDLib has it");
+    }
+
+    #[test]
+    fn a_comment_sent_shows_only_in_the_comments_and_a_message_of_the_group_only_there() {
+        use tdlib_rs::{enums, types};
+        let mut app = test_app("sent-comment-pane");
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 5, "hi")]);
+        // The discussion group itself is the chat open.
+        let mut group = OpenChat::new(-500);
+        group.add_page(Page::Latest, Vec::new());
+        app.open = Some(group);
+        let sent = |id, thread: Option<i64>| {
+            Update::MessageSendSucceeded(types::UpdateMessageSendSucceeded {
+                message: types::Message {
+                    topic_id: thread.map(|message_thread_id| {
+                        enums::MessageTopic::Thread(types::MessageTopicThread { message_thread_id })
+                    }),
+                    ..yours(-500, id, false)
+                },
+                old_message_id: 900,
+            })
+        };
+        let in_comments =
+            |app: &App, id| (app.comments.as_ref().unwrap().open.messages).contains_key(&id);
+        app.on_update(sent(1070, Some(9)));
+        assert!(in_comments(&app, 1070) && !loaded(&app, 1070));
+        app.on_update(sent(1071, None));
+        assert!(!in_comments(&app, 1071) && loaded(&app, 1071));
+    }
+
+    #[test]
+    fn a_message_kept_while_it_sends_follows_its_content_and_replies_follow_its_id() {
+        let (mut app, place) = sending_among_old("unsent-content");
+        let open = app.open.as_mut().unwrap();
+        open.reply = Some(Replied::new(1061, &open.messages[&1061]));
+        app.jump_to_newest(Pane::Chat);
+        let edited = tdlib_text(place.0, 1061, "edited since").content;
+        let open = app.open.as_mut().unwrap();
+        open.set_content(1061, &edited);
+        let mut page = page_of(place.0, 1001..=1091).unwrap();
+        page.retain(|m| m.id != 1061);
+        app.on_history(place, Page::Latest, Some(page));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(open.messages[&1061].text, "edited since");
+
+        app.open.as_mut().unwrap().unload();
+        is_sent(&mut app, 1061, 1070);
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(open.reply.as_ref().unwrap().id, 1070);
+    }
+
+    #[test]
+    fn a_message_deleted_while_it_was_sending_does_not_come_back() {
+        use tdlib_rs::types;
+        let (mut app, place) = just_opened("unsent-deleted");
+        app.jump_to_message(Pane::Chat, 400);
+        app.on_history(place, Page::Around(400), page_of(place.0, 380..=440));
+        app.jump_to_newest(Pane::Chat);
+        app.on_update(Update::NewMessage(types::UpdateNewMessage {
+            message: yours(place.0, 1061, true),
+        }));
+        app.open.as_mut().unwrap().remove(&[1061]);
+        app.on_history(place, Page::Latest, page_of(place.0, 1001..=1060));
+        let open = app.open.as_ref().unwrap();
+        assert!(open.at_newest && !open.messages.contains_key(&1061));
+    }
+
+    #[test]
+    fn g_waits_for_the_newest_page_on_its_way_but_not_for_a_jumps() {
+        let (mut app, place) = just_opened("g-loading");
+        comes(&mut app, 2000);
+        press(&mut app, KeyCode::Char('G'), KeyModifiers::SHIFT);
+        let open = app.open.as_ref().unwrap();
+        assert!(open.messages.contains_key(&2000), "nothing was asked again");
+
+        app.on_history(place, Page::Latest, page_of(place.0, 1941..=2000));
+        app.jump_to_message(Pane::Chat, 400);
+        press(&mut app, KeyCode::Char('G'), KeyModifiers::SHIFT);
+        assert_eq!(app.open.as_ref().unwrap().loading, Some(Page::Latest));
+        app.on_history(place, Page::Around(400), page_of(place.0, 380..=440));
+        let open = app.open.as_ref().unwrap();
+        assert!(!open.messages.contains_key(&400), "the jump was given up");
+    }
+
+    #[test]
+    fn a_jump_refused_while_older_messages_loaded_has_them_loaded_again() {
+        let (mut app, place) = just_opened("jump-over-older");
+        app.on_history(place, Page::Latest, page_of(place.0, 1060..=1060));
+        let loading = |app: &App| app.open.as_ref().unwrap().loading;
+        assert_eq!(loading(&app), Some(Page::Older(1060)));
+        app.jump_to_message(Pane::Chat, 500);
+        app.on_history(place, Page::Around(500), None);
+        assert_eq!(loading(&app), Some(Page::Older(1060)));
+    }
+
+    #[test]
+    fn a_comment_that_comes_while_older_ones_show_is_remembered() {
+        use tdlib_rs::{enums, types};
+        let mut app = test_app("comments-missed");
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 5, "hi")]);
+        app.comments.as_mut().unwrap().open.at_newest = false;
+        let message = types::Message {
+            topic_id: Some(enums::MessageTopic::Thread(types::MessageTopicThread {
+                message_thread_id: 9,
+            })),
+            ..tdlib_text(-500, 8, "nice post")
+        };
+        app.on_update(Update::NewMessage(types::UpdateNewMessage { message }));
+        let open = &app.comments.as_ref().unwrap().open;
+        assert_eq!((open.missed, open.messages.contains_key(&8)), (8, false));
+        assert_eq!(app.open.as_ref().unwrap().missed, 0, "not the chat's");
+    }
+
+    #[test]
+    fn a_missed_message_deleted_since_is_looked_for_once() {
+        let mut app = gone_to("missed-deleted", 30, "Landing in Tokyo at nine");
+        let open = app.open.as_mut().unwrap();
+        let place = (open.chat_id, None);
+        (open.at_newest, open.missed, open.selected) = (false, 5000, None);
+        open.loading = Some(Page::Newer(1060));
+        app.on_history(place, Page::Newer(1060), Some(Vec::new()));
+        assert_eq!(
+            app.open.as_ref().unwrap().loading,
+            Some(Page::Newer(1060)),
+            "it may have come after that page"
+        );
+        app.on_history(place, Page::Newer(1060), Some(Vec::new()));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!((open.loading, open.at_newest), (None, true));
+    }
+
+    #[test]
+    fn a_missed_message_is_looked_for_until_its_page_comes() {
+        let (mut app, place) = just_opened("missed-far");
+        app.on_history(place, Page::Latest, page_of(place.0, 1001..=1060));
+        let open = app.open.as_mut().unwrap();
+        (open.at_newest, open.missed) = (false, 1300);
+        // Each of these pages ends at what TDLib last said is the newest.
+        for (last, next) in [(1100, 1100), (1200, 1200)] {
+            let newest = tdlib_text(place.0, last, "newest as far as known");
+            app.chats.set_last_message(place.0, Some(&newest), &[]);
+            app.load_newer_messages(Pane::Chat);
+            let page = app.open.as_ref().unwrap().loading.unwrap();
+            app.on_history(place, page, page_of(place.0, last - 99..=last));
+            let open = app.open.as_ref().unwrap();
+            assert_eq!(open.loading, Some(Page::Newer(next)));
+            assert!(!open.at_newest);
+        }
+        // Refused, and an older page says nothing of those after.
+        app.on_history(place, Page::Newer(1200), None);
+        app.load_older_messages(Pane::Chat);
+        app.on_history(place, Page::Older(1001), page_of(place.0, 901..=1000));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(
+            (open.at_newest, open.loading),
+            (false, Some(Page::Newer(1200)))
+        );
+        app.on_history(place, Page::Newer(1200), page_of(place.0, 1201..=1300));
+        assert!(app.open.as_ref().unwrap().at_newest);
+    }
+
+    #[test]
+    fn one_missed_while_another_is_looked_for_is_looked_for_too() {
+        let (mut app, place) = just_opened("missed-meanwhile");
+        app.on_history(place, Page::Latest, page_of(place.0, 1141..=1200));
+        let open = app.open.as_mut().unwrap();
+        (open.at_newest, open.missed) = (false, 1300);
+        let newest = tdlib_text(place.0, 1200, "newest as far as known");
+        app.chats.set_last_message(place.0, Some(&newest), &[]);
+        app.load_newer_messages(Pane::Chat);
+        app.on_history(place, Page::Newer(1200), Some(Vec::new()));
+        assert_eq!(app.open.as_ref().unwrap().loading, Some(Page::Newer(1200)));
+        // 1300 was deleted; 1301 comes after TDLib put that page together.
+        let came = tdlib_text(place.0, 1301, "meanwhile");
+        app.open.as_mut().unwrap().miss(came);
+        app.on_history(place, Page::Newer(1200), Some(Vec::new()));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(
+            (open.at_newest, open.loading),
+            (false, Some(Page::Newer(1200)))
+        );
+    }
+
+    #[test]
+    fn a_page_that_ends_where_newer_ones_were_refused_isnt_the_newest() {
+        let (mut app, place) = just_opened("missed-refused");
+        app.on_history(place, Page::Latest, page_of(place.0, 1141..=1200));
+        let open = app.open.as_mut().unwrap();
+        (open.at_newest, open.missed) = (false, 1300);
+        let newest = tdlib_text(place.0, 1200, "newest as far as known");
+        app.chats.set_last_message(place.0, Some(&newest), &[]);
+        app.load_newer_messages(Pane::Chat);
+        app.on_history(place, Page::Newer(1200), Some(Vec::new()));
+        app.on_history(place, Page::Newer(1200), None);
+        assert_eq!(app.open.as_ref().unwrap().loading, None);
+        app.jump_to_message(Pane::Chat, 1050);
+        app.on_history(place, Page::Around(1050), page_of(place.0, 1001..=1100));
+        app.load_newer_messages(Pane::Chat);
+        app.on_history(place, Page::Newer(1100), page_of(place.0, 1101..=1200));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(
+            (open.at_newest, open.loading),
+            (false, Some(Page::Newer(1200)))
+        );
+    }
+
+    #[test]
+    fn an_empty_chat_a_jump_failed_in_still_shows_what_comes() {
+        let mut app = test_app("empty-jump");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.chats.set_unread(chat_id, 0);
+        let place = (chat_id, None);
+        let mut open = OpenChat::new(chat_id);
+        open.all_loaded = true;
+        app.open = Some(open);
+        app.jump_to_message(Pane::Chat, 400);
+        app.on_history(place, Page::Around(400), None);
+        app.on_history(place, Page::Latest, Some(Vec::new()));
+        comes(&mut app, 2000);
+        assert!(app.open.as_ref().unwrap().messages.contains_key(&2000));
+
+        // Its first page refused too, what comes has it asked for again.
+        app.open = Some(OpenChat::new(chat_id));
+        app.jump_to_message(Pane::Chat, 400);
+        app.on_history(place, Page::Around(400), None);
+        app.on_history(place, Page::Latest, None);
+        assert_eq!(app.open.as_ref().unwrap().loading, None);
+        comes(&mut app, 2001);
+        assert_eq!(app.open.as_ref().unwrap().loading, Some(Page::Latest));
+    }
+
+    #[test]
+    fn enter_before_the_search_typed_is_made_opens_nothing_and_makes_it() {
+        let mut app = test_app("search-everywhere-early-enter");
+        let open = app.open.as_ref().unwrap().chat_id;
+        search_everywhere_for(&mut app, "tok");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.global_search.is_some(), "nothing listed yet");
+        let found = vec![tdlib_text(open, 77, "tok")];
+        app.on_tg(found_everywhere(&app, "tok", found));
+
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.global_search.is_some(), "that row is of \"tok\"");
+        let asked = app.global_asked;
+        app.search_everywhere(Instant::now());
+        assert_eq!(app.global_asked, asked + 1, "without waiting");
+        let found = vec![tdlib_text(open, 78, "toky")];
+        app.on_tg(found_everywhere(&app, "toky", found));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.global_search.is_none());
+        let landed = app.open.as_ref().unwrap().landed.as_ref();
+        assert_eq!(landed.map(|l| l.id), Some(78));
+    }
+
+    #[test]
+    fn a_message_landed_on_near_the_end_of_what_is_loaded_loads_more_round_it() {
+        // The 3rd of 60: older ones come first, then nothing is missing.
+        let mut app = gone_to("landed-edge", 3, "Landing in Tokyo at nine");
+        let open = app.open.as_ref().unwrap();
+        let place = (open.chat_id, None);
+        assert_eq!(open.loading, Some(Page::Older(1001)));
+        let older = (900..940).map(|id| tdlib_text(place.0, id, "filler"));
+        app.on_history(place, Page::Older(1001), Some(older.collect()));
+        assert_eq!(app.open.as_ref().unwrap().loading, None);
+        let (at, height) = tokyo_row(&mut app);
+        assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+
+        let app = gone_to("landed-edge-newer", 58, "Landing in Tokyo at nine");
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(open.loading, Some(Page::Newer(1060)));
+
+        // Half of a pane this tall takes more than the 29 before it.
+        let mut app = gone_to("landed-tall-pane", 30, "Landing in Tokyo at nine");
+        assert_eq!(app.open.as_ref().unwrap().loading, None);
+        let mut terminal = Terminal::new(TestBackend::new(120, 100)).unwrap();
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        app.load_round_landed(Pane::Chat, true, true);
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(open.loading, Some(Page::Older(1001)));
+    }
+
+    #[test]
+    fn the_wheel_does_not_stop_a_message_on_its_way_from_landing() {
+        let mut app = gone_to("landed-wheel", 30, "Landing in Tokyo at nine");
+        history_and_lit(&mut app);
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.land(Pane::Chat, 530, Light::Bubble(String::new()));
+        history_and_lit(&mut app);
+        app.open.as_mut().unwrap().scroll_lines(3);
+        let mut page = page_of(chat_id, 501..=560).unwrap();
+        page[29] = tdlib_text(chat_id, 530, "Tokyo again");
+        app.on_history((chat_id, None), Page::Around(530), Some(page));
+        let (at, height) = tokyo_row(&mut app);
+        assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+    }
+
+    #[test]
+    fn the_search_of_every_chat_says_a_refusal_only_while_awaited_and_follows_deletions() {
+        let mut app = test_app("search-everywhere-updates");
+        let open = app.open.as_ref().unwrap().chat_id;
+        search_everywhere_for(&mut app, "tokyo");
+        let hints = |app: &mut App| screen_of(app, 120).last().unwrap().clone();
+        assert!(!hints(&mut app).contains("Enter"), "nothing to open yet");
+        let refused = |request| TgEvent::FoundEverywhere {
+            request,
+            query: "tokyo".into(),
+            page: Err("Too Many Requests".into()),
+        };
+        app.on_tg(refused(app.global_asked + 1));
+        assert_eq!(app.status, None, "not the page awaited");
+        app.on_tg(refused(app.global_asked));
+        assert_eq!(app.status.as_deref(), Some("Too Many Requests"));
+        assert!(hints(&mut app).contains("arrows try again"));
+        let asked = app.global_asked;
+        app.search_everywhere(Instant::now());
+        assert_eq!(app.global_asked, asked, "not again at once");
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        app.search_everywhere(Instant::now());
+        assert_eq!(app.global_asked, asked + 1, "again once the cursor moved");
+
+        let found = vec![tdlib_text(open, 77, "tokyo"), tdlib_text(open, 78, "tokyo")];
+        app.on_tg(TgEvent::FoundEverywhere {
+            request: app.global_asked,
+            query: "tokyo".into(),
+            page: Ok((found, "more".into())),
+        });
+        assert!(hints(&mut app).contains("Enter go to it"));
+        assert!(!hints(&mut app).contains("try again"));
+        // A later page refused leaves the rows to choose from.
+        app.search_everywhere(Instant::now());
+        app.on_tg(refused(app.global_asked));
+        let refused = hints(&mut app);
+        assert!(refused.contains("try again") && refused.contains("Enter go to it"));
+        // Typing starts a search over, which the arrows don't.
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+        assert!(!hints(&mut app).contains("try again"));
+        press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        app.on_tg(deleted(open, vec![77]));
+        let rows = &app.global_search.as_ref().unwrap().rows;
+        assert_eq!(rows.iter().map(|r| r.message_id).collect::<Vec<_>>(), [78]);
+    }
+
+    #[test]
+    fn the_search_of_every_chat_takes_pastes_on_one_line_and_ctrl_c_closes_it() {
+        let mut app = test_app("search-everywhere-keys");
+        press(&mut app, KeyCode::Char('S'), KeyModifiers::NONE);
+        // Letters of another layout are typed as they are; other Ctrl
+        // letters do nothing.
+        press(&mut app, KeyCode::Char('ж'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        assert_eq!(app.global_search.as_ref().unwrap().query, "ж");
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        app.on_terminal_event(Event::Paste("trip\nplans".into()));
+        assert_eq!(app.global_search.as_ref().unwrap().query, "trip plans");
+        assert!(app.open.as_ref().unwrap().attachments.is_empty());
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.global_search.is_none(), "Ctrl-c closes it");
         assert!(app.quit_deadline.is_none(), "without quitting");
     }
 
